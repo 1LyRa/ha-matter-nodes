@@ -730,8 +730,34 @@ function isChildOrAuxiliaryEntity(entityId, stateObj, regEntry, allStatesMap, ha
       return true;
     }
     if (domain === 'switch' && deviceEntities.length > 0 && deviceEntities.every((id) => id.startsWith('sensor.') || id.startsWith('binary_sensor.') || id.startsWith('switch.'))) {
-      const hasSensor = deviceEntities.some((id) => id.startsWith('sensor.') || id.startsWith('binary_sensor.'));
-      if (hasSensor) {
+      const electricalClasses = new Set(['power', 'current', 'voltage', 'energy', 'power_factor', 'apparent_power', 'reactive_power']);
+      const envSensorClasses = new Set([
+        'temperature', 'humidity', 'illuminance', 'pm25', 'pm10', 'co2', 'aqi',
+        'volatile_organic_compounds', 'moisture', 'motion', 'occupancy', 'presence',
+        'door', 'window', 'opening', 'smoke', 'gas', 'carbon_monoxide', 'vibration',
+      ]);
+      let hasElectricalSensor = false;
+      let hasEnvOrSecuritySensor = false;
+
+      for (const id of deviceEntities) {
+        if (!id.startsWith('sensor.') && !id.startsWith('binary_sensor.')) continue;
+        const sibReg = haClient.entityRegistry.get(id);
+        const dc = allStatesMap?.get(id)?.attributes?.device_class || sibReg?.device_class || sibReg?.original_device_class;
+
+        if ((dc && electricalClasses.has(dc)) || /_(?:power|current|voltage|energy|consumption)(?:_\d+)?$/i.test(id)) {
+          hasElectricalSensor = true;
+        }
+
+        if (sibReg?.entity_category !== 'config' && sibReg?.entity_category !== 'diagnostic') {
+          if (id.startsWith('binary_sensor.')) {
+            hasEnvOrSecuritySensor = true;
+          } else if (!/_(?:device|internal|chip|mcu)_temp(?:erature)?(?:_\d+)?$/i.test(id) && dc && envSensorClasses.has(dc)) {
+            hasEnvOrSecuritySensor = true;
+          }
+        }
+      }
+
+      if (!hasElectricalSensor && hasEnvOrSecuritySensor) {
         return true;
       }
     }
@@ -1176,9 +1202,7 @@ export class MatterManager {
             entityStates,
             isSubEntity: isSub,
           });
-          if (!this.entityToDeviceId.has(entityId)) {
-            this.entityToDeviceId.set(entityId, entityId);
-          }
+          this.entityToDeviceId.set(entityId, entityId);
         }
       }
 
@@ -1367,9 +1391,7 @@ export class MatterManager {
             entityId,
             isSubEntity: isSub,
           });
-          if (!this.entityToDeviceId.has(entityId)) {
-            this.entityToDeviceId.set(entityId, entityId);
-          }
+          this.entityToDeviceId.set(entityId, entityId);
         }
       }
 
@@ -1413,9 +1435,7 @@ export class MatterManager {
             entityStates,
             isSubEntity: isSub,
           });
-          if (!this.entityToDeviceId.has(entityId)) {
-            this.entityToDeviceId.set(entityId, entityId);
-          }
+          this.entityToDeviceId.set(entityId, entityId);
         }
       }
 
@@ -1565,9 +1585,7 @@ export class MatterManager {
           isSubEntity: ch.isSub,
           isMultiLight: false,
         });
-        if (!this.entityToDeviceId.has(entityId)) {
-          this.entityToDeviceId.set(entityId, entityId);
-        }
+        this.entityToDeviceId.set(entityId, entityId);
       } else {
         // Multi-channel light device
         const channels = grp.channels.map(buildLightChannel);
@@ -1766,7 +1784,7 @@ export class MatterManager {
           await entry.node.set({
             basicInformation: {
               hardwareVersionString: haVerString,
-              softwareVersionString: '1.7.8',
+              softwareVersionString: '1.7.9',
             },
           });
         } catch (_) {}
@@ -1869,7 +1887,7 @@ export class MatterManager {
           hardwareVersion: 1,
           hardwareVersionString: haVerString,
           softwareVersion: 1,
-          softwareVersionString: '1.7.8',
+          softwareVersionString: '1.7.9',
         },
       });
 
@@ -1881,7 +1899,7 @@ export class MatterManager {
             productName: dev.friendlyName.slice(0, 32),
             productLabel: dev.friendlyName.slice(0, 64),
             hardwareVersionString: haVerString,
-            softwareVersionString: '1.7.8',
+            softwareVersionString: '1.7.9',
           },
         });
       } catch (err) {

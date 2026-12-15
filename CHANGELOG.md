@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.7.9] - 2026-12-15
+
+- **Smart Plug & Switch State-Sync Fix**:
+  - Updated `isChildOrAuxiliaryEntity()` so switches sharing a device with electrical monitoring sensors (`power`, `current`, `voltage`, `energy`, `power_factor`, `apparent_power`, `reactive_power`) are no longer misclassified as auxiliary switches of a sensor device; only switches on true environmental/security sensor devices (without electrical monitoring sensors) are classified as auxiliary.
+  - Updated `syncWithHAStates()` to unconditionally bind `entityToDeviceId` to `entityId` whenever a standalone switch, fan, closure, or light is registered in `discoveredDevices`, ensuring announced or `showAllSensors`-exposed sub-entities still receive Home Assistant `state_changed` updates.
+
 ## [1.7.8] - 2026-11-20
 
 - **Matter 1.5 Child `ClosurePanelDevice` (`0x0231`) & `ClosureDimension` (`0x0105`) Endpoint**:
