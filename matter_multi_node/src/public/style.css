@@ -474,6 +474,19 @@ body {
   border-color: rgba(129, 140, 248, 0.4);
 }
 
+.pill.type-badge.thermostat {
+  background: rgba(249, 115, 22, 0.15);
+  color: #ea580c;
+  border: 1px solid rgba(249, 115, 22, 0.35);
+  font-weight: 700;
+}
+
+[data-theme="dark"] .pill.type-badge.thermostat {
+  background: rgba(249, 115, 22, 0.25);
+  color: #fb923c;
+  border-color: rgba(251, 146, 60, 0.45);
+}
+
 .pill.announced {
   background: var(--primary-subtle);
   color: var(--primary);

@@ -127,6 +127,99 @@ function convertMatterToTemperature(value, unit) {
   return Math.round(celsius * 10) / 10;
 }
 
+function snapTemperatureToStep(value, step) {
+  if (value === null || value === undefined || isNaN(value)) return value;
+  const num = Number(value);
+  if (!step || isNaN(step) || step <= 0) {
+    return Math.round(num * 10) / 10;
+  }
+  const decimals = (String(step).split('.')[1] || '').length;
+  const snapped = Math.round(num / step) * step;
+  return Number(snapped.toFixed(Math.max(1, decimals)));
+}
+
+function detectClimateKind(entityId, friendlyName, supportedModes = [], hasFanSupport = false) {
+  const combined = `${entityId || ''} ${friendlyName || ''}`.toLowerCase();
+  const hasCool = supportedModes.includes('cool');
+  const hasDry = supportedModes.includes('dry');
+  const hasFanOnly = supportedModes.includes('fan_only');
+
+  if (
+    hasFanSupport ||
+    (hasCool && (hasDry || hasFanOnly)) ||
+    /(?:air[_\s-]?conditioner|\bac\b|mini[_\s-]?split|heat[_\s-]?pump_ac)/i.test(combined)
+  ) {
+    return 'ac';
+  }
+  return 'thermostat';
+}
+
+function haHvacActionToRunningState(hvacAction) {
+  switch (String(hvacAction || '').toLowerCase()) {
+    case 'heating':
+    case 'preheating':
+      return { heat: true, cool: false, fan: false };
+    case 'cooling':
+      return { heat: false, cool: true, fan: false };
+    case 'fan':
+      return { heat: false, cool: false, fan: true };
+    case 'drying':
+      return { heat: false, cool: true, fan: true };
+    case 'idle':
+    case 'off':
+    default:
+      return { heat: false, cool: false, fan: false };
+  }
+}
+
+function haHvacActionToRunningMode(hvacAction, hvacMode, dev) {
+  const action = String(hvacAction || '').toLowerCase();
+  if ((action === 'heating' || action === 'preheating') && dev.hasHeat) {
+    return Thermostat.ThermostatRunningMode.Heat;
+  }
+  if (action === 'cooling' && dev.hasCool) {
+    return Thermostat.ThermostatRunningMode.Cool;
+  }
+  if (action === 'idle' || action === 'off') {
+    return Thermostat.ThermostatRunningMode.Off;
+  }
+  if (hvacMode === 'heat' && dev.hasHeat) {
+    return Thermostat.ThermostatRunningMode.Heat;
+  }
+  if (hvacMode === 'cool' && dev.hasCool) {
+    return Thermostat.ThermostatRunningMode.Cool;
+  }
+  return Thermostat.ThermostatRunningMode.Off;
+}
+
+function computeThermostatSetpointBounds(dev) {
+  const rawMinM = convertTemperatureToMatter(dev.minTemp, dev.tempUnit);
+  const rawMaxM = convertTemperatureToMatter(dev.maxTemp, dev.tempUnit);
+  const deadband = dev.hasAuto ? 150 : 0; // 1.5°C when AutoMode is enabled
+
+  // Heating-only thermostat: honor full HA min_temp / max_temp range (e.g. 5°C - 35°C)
+  if (dev.hasHeat && !dev.hasCool) {
+    const heatMin = rawMinM !== null ? Math.max(-27315, Math.min(3500, rawMinM)) : 700;
+    const heatMax = rawMaxM !== null ? Math.max(heatMin + 100, Math.min(5000, rawMaxM)) : 3000;
+    return { heatMin, heatMax, coolMin: 1600, coolMax: 3200, deadband: 0 };
+  }
+
+  // Cooling-only climate unit: honor full HA min_temp / max_temp range
+  if (dev.hasCool && !dev.hasHeat) {
+    const coolMin = rawMinM !== null ? Math.max(-27315, Math.min(3500, rawMinM)) : 1600;
+    const coolMax = rawMaxM !== null ? Math.max(coolMin + 100, Math.min(5000, rawMaxM)) : 3200;
+    return { heatMin: 700, heatMax: 3000, coolMin, coolMax, deadband: 0 };
+  }
+
+  // Dual heating & cooling (with or without AutoMode): maintain Matter deadband invariant
+  // minCool - minHeat >= deadband and maxCool - maxHeat >= deadband while preserving persisted defaults
+  const heatMin = rawMinM !== null ? Math.min(700, Math.max(-27315, rawMinM)) : 700;
+  const heatMax = 3000;
+  const coolMin = 1600;
+  const coolMax = rawMaxM !== null ? Math.max(3200, Math.min(5000, rawMaxM)) : 3200;
+  return { heatMin, heatMax, coolMin, coolMax, deadband };
+}
+
 function haModeToMatterSystemMode(mode) {
   switch (mode) {
     case 'off': return Thermostat.SystemMode.Off;
@@ -145,10 +238,15 @@ function haModeToMatterSystemMode(mode) {
 function matterSystemModeToHa(mode, supported = []) {
   switch (mode) {
     case Thermostat.SystemMode.Off: return 'off';
-    case Thermostat.SystemMode.Cool: return 'cool';
-    case Thermostat.SystemMode.Heat: return 'heat';
-    case Thermostat.SystemMode.EmergencyHeat: return supported.includes('emergency_heat') ? 'emergency_heat' : 'heat';
-    case Thermostat.SystemMode.Auto: return supported.includes('auto') ? 'auto' : (supported.includes('heat_cool') ? 'heat_cool' : 'cool');
+    case Thermostat.SystemMode.Cool: return supported.includes('cool') ? 'cool' : (supported.find((m) => m !== 'off') || 'off');
+    case Thermostat.SystemMode.Heat: return supported.includes('heat') ? 'heat' : (supported.find((m) => m !== 'off') || 'off');
+    case Thermostat.SystemMode.EmergencyHeat: return supported.includes('emergency_heat') ? 'emergency_heat' : (supported.includes('heat') ? 'heat' : 'off');
+    case Thermostat.SystemMode.Auto:
+      return supported.includes('auto')
+        ? 'auto'
+        : (supported.includes('heat_cool')
+          ? 'heat_cool'
+          : (supported.includes('heat') ? 'heat' : (supported.includes('cool') ? 'cool' : 'off')));
     case Thermostat.SystemMode.FanOnly: return supported.includes('fan_only') ? 'fan_only' : 'off';
     case Thermostat.SystemMode.Dry: return supported.includes('dry') ? 'dry' : 'off';
     case Thermostat.SystemMode.Sleep: return supported.includes('sleep') ? 'sleep' : 'off';
@@ -1276,6 +1374,14 @@ export class MatterManager {
           }
         }
 
+        const hasFanSupport = Boolean(
+          hasNativeFanMode ||
+          companionFanEntity ||
+          companionSelectFan ||
+          supportedModes.includes('fan_only')
+        );
+        const climateKind = detectClimateKind(entityId, friendlyName, supportedModes, hasFanSupport);
+
         let fanModes = [];
         if (hasNativeFanMode && rawFanModes.length > 0) {
           fanModes = rawFanModes;
@@ -1291,20 +1397,18 @@ export class MatterManager {
             ? selState.attributes.options
             : ['auto', 'low', 'medium', 'high'];
           if (!fanMode) fanMode = selState?.state || null;
-        } else if (presetModes.length > 0) {
-          fanModes = presetModes;
-          if (!fanMode) fanMode = presetMode;
-        } else {
+        } else if (hasFanSupport) {
           fanModes = ['auto', 'low', 'medium', 'high'];
         }
 
+        const tempUnit = stateObj.attributes?.temperature_unit || stateObj.attributes?.unit_of_measurement || '°C';
         const currentTemp = stateObj.attributes?.current_temperature ?? null;
         const targetTemp = stateObj.attributes?.temperature ?? null;
         const targetTempLow = stateObj.attributes?.target_temp_low ?? null;
         const targetTempHigh = stateObj.attributes?.target_temp_high ?? null;
-        const minTemp = stateObj.attributes?.min_temp ?? (stateObj.attributes?.unit_of_measurement === '°F' ? 45 : 7);
-        const maxTemp = stateObj.attributes?.max_temp ?? (stateObj.attributes?.unit_of_measurement === '°F' ? 95 : 35);
-        const tempUnit = stateObj.attributes?.unit_of_measurement || '°C';
+        const minTemp = stateObj.attributes?.min_temp ?? ((tempUnit === '°F' || tempUnit === 'F') ? 45 : 7);
+        const maxTemp = stateObj.attributes?.max_temp ?? ((tempUnit === '°F' || tempUnit === 'F') ? 95 : 35);
+        const targetTempStep = stateObj.attributes?.target_temp_step ?? null;
         const hvacMode = stateObj.state;
         const hvacAction = stateObj.attributes?.hvac_action || null;
         const isOn = hvacMode !== 'off';
@@ -1320,6 +1424,7 @@ export class MatterManager {
           id: entityId,
           domain,
           deviceKind: 'climate',
+          climateKind,
           friendlyName,
           isOn,
           isAvailable,
@@ -1333,6 +1438,7 @@ export class MatterManager {
           presetModes,
           presetMode,
           hasNativeFanMode,
+          hasFanSupport,
           companionFanEntity,
           companionSelectFan,
           hasCool: hasCool || (!hasHeat && !hasCool),
@@ -1344,6 +1450,7 @@ export class MatterManager {
           targetTempHigh,
           minTemp,
           maxTemp,
+          targetTempStep,
           tempUnit,
           entityId,
         });
@@ -1784,7 +1891,7 @@ export class MatterManager {
           await entry.node.set({
             basicInformation: {
               hardwareVersionString: haVerString,
-              softwareVersionString: '1.7.9',
+              softwareVersionString: '1.8.0',
             },
           });
         } catch (_) {}
@@ -1887,7 +1994,7 @@ export class MatterManager {
           hardwareVersion: 1,
           hardwareVersionString: haVerString,
           softwareVersion: 1,
-          softwareVersionString: '1.7.9',
+          softwareVersionString: '1.8.0',
         },
       });
 
@@ -1899,7 +2006,7 @@ export class MatterManager {
             productName: dev.friendlyName.slice(0, 32),
             productLabel: dev.friendlyName.slice(0, 64),
             hardwareVersionString: haVerString,
-            softwareVersionString: '1.7.9',
+            softwareVersionString: '1.8.0',
           },
         });
       } catch (err) {
@@ -2300,35 +2407,43 @@ export class MatterManager {
         if (dev.hasCool) features.push(Thermostat.Feature.Cooling);
         if (dev.hasAuto) features.push(Thermostat.Feature.AutoMode);
 
-        const hasFanControl = Array.isArray(dev.fanModes) && dev.fanModes.length > 0;
-        const fanSeq = haFanModesToMatterSequence(dev.fanModes);
-        const currentFM = haFanModeToMatter(dev.fanMode);
-        const currentPct = haFanModeToPercent(dev.fanMode, dev.fanModes);
-        const speedMax = Math.max(1, getOrderedFanSettings(dev.fanModes).length);
-        const currentSpd = haFanModeToSpeed(dev.fanMode, dev.fanModes);
+        const includeOnOff = dev.climateKind === 'ac';
+        const includeFanControl = Boolean(dev.hasFanSupport && Array.isArray(dev.fanModes) && dev.fanModes.length > 0);
 
-        const ThermostatClass = ThermostatDevice.with(
+        const behaviors = [
           ThermostatServer.with(...features),
           ThermostatUserInterfaceConfigurationServer,
-          OnOffServer,
-          FanControlServer.with(FanControl.Feature.MultiSpeed, FanControl.Feature.Auto)
-        );
+        ];
+        if (includeOnOff) {
+          behaviors.push(OnOffServer);
+        }
+        if (includeFanControl) {
+          behaviors.push(FanControlServer.with(FanControl.Feature.MultiSpeed, FanControl.Feature.Auto));
+        }
 
-        const localTemp = convertTemperatureToMatter(dev.currentTemp, dev.tempUnit) ?? 2100;
-        const mTarget = dev.targetTemp !== null ? convertTemperatureToMatter(dev.targetTemp, dev.tempUnit) : 2200;
+        const ThermostatClass = ThermostatDevice.with(...behaviors);
 
-        let mCool = dev.hasAuto && dev.targetTempHigh !== null
+        const bounds = computeThermostatSetpointBounds(dev);
+        const localTemp = convertTemperatureToMatter(dev.currentTemp, dev.tempUnit);
+        const mTarget = dev.targetTemp !== null && dev.targetTemp !== undefined
+          ? convertTemperatureToMatter(dev.targetTemp, dev.tempUnit)
+          : null;
+
+        let mCool = dev.hasAuto && dev.targetTempHigh !== null && dev.targetTempHigh !== undefined
           ? convertTemperatureToMatter(dev.targetTempHigh, dev.tempUnit)
-          : (dev.hvacMode === 'cool' ? mTarget : 2400);
+          : (mTarget !== null && (!dev.hasHeat || dev.hvacMode === 'cool') ? mTarget : 2400);
 
-        let mHeat = dev.hasAuto && dev.targetTempLow !== null
+        let mHeat = dev.hasAuto && dev.targetTempLow !== null && dev.targetTempLow !== undefined
           ? convertTemperatureToMatter(dev.targetTempLow, dev.tempUnit)
-          : (dev.hvacMode === 'heat' ? mTarget : 2000);
+          : (mTarget !== null && (!dev.hasCool || dev.hvacMode === 'heat' || dev.hvacMode === 'emergency_heat') ? mTarget : 2000);
 
-        mHeat = Math.max(700, Math.min(3000, mHeat));
-        mCool = Math.max(1600, Math.min(3200, mCool));
-        if (dev.hasAuto && mCool < mHeat + 150) {
-          mCool = Math.min(3200, mHeat + 150);
+        mHeat = Math.max(bounds.heatMin, Math.min(bounds.heatMax, mHeat));
+        mCool = Math.max(bounds.coolMin, Math.min(bounds.coolMax, mCool));
+        if (dev.hasAuto && mCool < mHeat + bounds.deadband) {
+          mCool = Math.min(bounds.coolMax, mHeat + bounds.deadband);
+          if (mCool - mHeat < bounds.deadband) {
+            mHeat = Math.max(bounds.heatMin, mCool - bounds.deadband);
+          }
         }
 
         const mControlSeq = (dev.hasHeat && dev.hasCool)
@@ -2338,27 +2453,34 @@ export class MatterManager {
           : Thermostat.ControlSequenceOfOperation.HeatingOnly;
 
         const mSystemMode = haModeToMatterSystemMode(dev.hvacMode);
+        const initialRunningState = haHvacActionToRunningState(dev.hvacAction);
 
         const tConfig = {
           localTemperature: localTemp,
           systemMode: mSystemMode,
           controlSequenceOfOperation: mControlSeq,
+          thermostatRunningState: initialRunningState,
         };
 
         if (dev.hasCool) {
           tConfig.occupiedCoolingSetpoint = mCool;
-          tConfig.minCoolSetpointLimit = 1600;
-          tConfig.maxCoolSetpointLimit = 3200;
+          tConfig.absMinCoolSetpointLimit = bounds.coolMin;
+          tConfig.absMaxCoolSetpointLimit = bounds.coolMax;
+          tConfig.minCoolSetpointLimit = bounds.coolMin;
+          tConfig.maxCoolSetpointLimit = bounds.coolMax;
         }
 
         if (dev.hasHeat) {
           tConfig.occupiedHeatingSetpoint = mHeat;
-          tConfig.minHeatSetpointLimit = 700;
-          tConfig.maxHeatSetpointLimit = 3000;
+          tConfig.absMinHeatSetpointLimit = bounds.heatMin;
+          tConfig.absMaxHeatSetpointLimit = bounds.heatMax;
+          tConfig.minHeatSetpointLimit = bounds.heatMin;
+          tConfig.maxHeatSetpointLimit = bounds.heatMax;
         }
 
         if (dev.hasAuto) {
-          tConfig.minSetpointDeadBand = 15;
+          tConfig.minSetpointDeadBand = Math.round(bounds.deadband / 10);
+          tConfig.thermostatRunningMode = haHvacActionToRunningMode(dev.hvacAction, dev.hvacMode, dev);
         }
 
         const endpointConfig = {
@@ -2367,10 +2489,21 @@ export class MatterManager {
           thermostatUserInterfaceConfiguration: {
             temperatureDisplayMode: (dev.tempUnit === '°F' || dev.tempUnit === 'F') ? 1 : 0,
           },
-          onOff: {
+        };
+
+        if (includeOnOff) {
+          endpointConfig.onOff = {
             onOff: dev.isOn,
-          },
-          fanControl: {
+          };
+        }
+
+        if (includeFanControl) {
+          const fanSeq = haFanModesToMatterSequence(dev.fanModes);
+          const currentFM = haFanModeToMatter(dev.fanMode);
+          const currentPct = haFanModeToPercent(dev.fanMode, dev.fanModes);
+          const speedMax = Math.max(1, getOrderedFanSettings(dev.fanModes).length);
+          const currentSpd = haFanModeToSpeed(dev.fanMode, dev.fanModes);
+          endpointConfig.fanControl = {
             fanMode: currentFM,
             fanModeSequence: fanSeq,
             percentSetting: currentPct,
@@ -2378,29 +2511,47 @@ export class MatterManager {
             speedMax: speedMax,
             speedSetting: currentSpd,
             speedCurrent: currentSpd,
-          },
-        };
+          };
+        }
 
         const endpoint = await node.add(ThermostatClass, endpointConfig);
         endpoints.thermostat = endpoint;
 
         let updatingFromHA = false;
         let tempDebounceTimer = null;
+        let fanDebounceTimer = null;
         const pendingSetpoints = {};
+
+        cleanup = () => {
+          if (tempDebounceTimer) {
+            clearTimeout(tempDebounceTimer);
+            tempDebounceTimer = null;
+          }
+          if (fanDebounceTimer) {
+            clearTimeout(fanDebounceTimer);
+            fanDebounceTimer = null;
+          }
+        };
 
         const sendSetpointsToHA = () => {
           if (tempDebounceTimer) clearTimeout(tempDebounceTimer);
           tempDebounceTimer = setTimeout(async () => {
             tempDebounceTimer = null;
             try {
-              if (dev.hasAuto && (dev.hvacMode === 'auto' || dev.hvacMode === 'heat_cool')) {
+              const usesDualRange = Boolean(
+                dev.hasAuto &&
+                (dev.hvacMode === 'auto' || dev.hvacMode === 'heat_cool') &&
+                (dev.targetTempLow !== null || dev.targetTempHigh !== null)
+              );
+              if (usesDualRange) {
                 const payload = {};
                 if (pendingSetpoints.cooling !== undefined) payload.target_temp_high = pendingSetpoints.cooling;
                 if (pendingSetpoints.heating !== undefined) payload.target_temp_low = pendingSetpoints.heating;
                 console.log(`[Matter Node: ${dev.friendlyName}] Syncing dual setpoints to HA:`, payload);
                 await this.haClient.callService('climate', 'set_temperature', dev.entityId, payload);
               } else {
-                const targetVal = dev.hvacMode === 'heat'
+                const preferHeating = (dev.hasHeat && !dev.hasCool) || dev.hvacMode === 'heat' || dev.hvacMode === 'emergency_heat';
+                const targetVal = preferHeating
                   ? (pendingSetpoints.heating ?? pendingSetpoints.cooling)
                   : (pendingSetpoints.cooling ?? pendingSetpoints.heating);
                 if (targetVal !== undefined) {
@@ -2415,114 +2566,121 @@ export class MatterManager {
           }, 120);
         };
 
+        const tEvents = endpoint.events.thermostat;
+
         // Thermostat HVAC Mode changes
-        endpoint.events.thermostat.events.systemMode$Changed.on(async (newMode) => {
-          if (updatingFromHA) return;
-          const targetHaMode = matterSystemModeToHa(newMode, dev.supportedModes);
-          console.log(`[Matter Node: ${dev.friendlyName}] Thermostat systemMode changed: ${newMode} -> HA mode: ${targetHaMode}`);
-          dev.hvacMode = targetHaMode;
-          dev.isOn = targetHaMode !== 'off';
-          info.hvacMode = targetHaMode;
-          info.isOn = dev.isOn;
-          await this.haClient.callService('climate', 'set_hvac_mode', dev.entityId, { hvac_mode: targetHaMode });
-        });
-
-        // Dedicated On/Off Power Button for Google Home
-        const onOffEvent = endpoint.events.onOff?.events?.onOff$Changed || endpoint.events.onOff?.events?.onOff$Changing;
-        if (onOffEvent) {
-          onOffEvent.on(async (newValue) => {
+        const systemModeEvent = tEvents?.systemMode$Changed || tEvents?.events?.systemMode$Changed;
+        if (systemModeEvent) {
+          systemModeEvent.on(async (newMode) => {
             if (updatingFromHA) return;
-            console.log(`[Matter Node: ${dev.friendlyName}] Climate power toggle command: ${newValue ? 'ON' : 'OFF'}`);
-            dev.isOn = newValue;
-            info.isOn = newValue;
-
-            if (newValue) {
-              try {
-                await this.haClient.callService('climate', 'turn_on', dev.entityId);
-              } catch (err) {
-                const activeMode = dev.supportedModes.find((m) => m !== 'off') || 'cool';
-                console.log(`[Matter Node: ${dev.friendlyName}] turn_on fallback to set_hvac_mode: ${activeMode}`);
-                await this.haClient.callService('climate', 'set_hvac_mode', dev.entityId, { hvac_mode: activeMode });
-              }
-            } else {
-              try {
-                await this.haClient.callService('climate', 'turn_off', dev.entityId);
-              } catch (err) {
-                console.log(`[Matter Node: ${dev.friendlyName}] turn_off fallback to set_hvac_mode: off`);
-                await this.haClient.callService('climate', 'set_hvac_mode', dev.entityId, { hvac_mode: 'off' });
-              }
+            const targetHaMode = matterSystemModeToHa(newMode, dev.supportedModes);
+            console.log(`[Matter Node: ${dev.friendlyName}] Thermostat systemMode changed: ${newMode} -> HA mode: ${targetHaMode}`);
+            dev.hvacMode = targetHaMode;
+            dev.isOn = targetHaMode !== 'off';
+            if (info) {
+              info.hvacMode = targetHaMode;
+              info.isOn = dev.isOn;
             }
+            await this.haClient.callService('climate', 'set_hvac_mode', dev.entityId, { hvac_mode: targetHaMode });
           });
         }
 
-        // Fan Speed & Fan Mode for Google Home (Native on Thermostat Endpoint)
-        let fanDebounceTimer = null;
+        // Dedicated On/Off Power Button for Air Conditioners in Google Home
+        if (includeOnOff) {
+          const onOffEvent = endpoint.events.onOff?.onOff$Changed || endpoint.events.onOff?.events?.onOff$Changed || endpoint.events.onOff?.events?.onOff$Changing;
+          if (onOffEvent) {
+            onOffEvent.on(async (newValue) => {
+              if (updatingFromHA) return;
+              console.log(`[Matter Node: ${dev.friendlyName}] Climate power toggle command: ${newValue ? 'ON' : 'OFF'}`);
+              dev.isOn = newValue;
+              if (info) info.isOn = newValue;
 
-        const applyFanCommand = async (targetHaMode, pct, spd) => {
-          if (updatingFromHA) return;
-          console.log(`[Matter Node: ${dev.friendlyName}] Fan command -> mode="${targetHaMode}", pct=${pct}%, spd=${spd}`);
-          dev.fanMode = targetHaMode;
-          info.fanMode = targetHaMode;
-
-          // 1. Companion fan entity (if physical device exposes a linked fan in HA)
-          if (dev.companionFanEntity) {
-            try {
-              if (pct !== null && pct !== undefined) {
-                await this.haClient.callService('fan', 'set_percentage', dev.companionFanEntity, { percentage: pct });
+              if (newValue) {
+                try {
+                  await this.haClient.callService('climate', 'turn_on', dev.entityId);
+                } catch (err) {
+                  const activeMode = dev.supportedModes.find((m) => m !== 'off') || (dev.hasHeat ? 'heat' : 'cool');
+                  console.log(`[Matter Node: ${dev.friendlyName}] turn_on fallback to set_hvac_mode: ${activeMode}`);
+                  await this.haClient.callService('climate', 'set_hvac_mode', dev.entityId, { hvac_mode: activeMode });
+                }
               } else {
-                await this.haClient.callService('fan', 'set_preset_mode', dev.companionFanEntity, { preset_mode: targetHaMode });
+                try {
+                  await this.haClient.callService('climate', 'turn_off', dev.entityId);
+                } catch (err) {
+                  console.log(`[Matter Node: ${dev.friendlyName}] turn_off fallback to set_hvac_mode: off`);
+                  await this.haClient.callService('climate', 'set_hvac_mode', dev.entityId, { hvac_mode: 'off' });
+                }
               }
-              return;
-            } catch (err) {
-              console.warn(`[Matter Node: ${dev.friendlyName}] Companion fan service call failed:`, err.message);
-            }
+            });
           }
+        }
 
-          // 2. Companion select entity for fan speed
-          if (dev.companionSelectFan) {
-            try {
-              await this.haClient.callService('select', 'select_option', dev.companionSelectFan, { option: targetHaMode });
-              return;
-            } catch (err) {
-              console.warn(`[Matter Node: ${dev.friendlyName}] Companion select service call failed:`, err.message);
-            }
-          }
+        // Fan Speed & Fan Mode for Climate Units with Fan Support
+        if (includeFanControl && endpoint.events?.fanControl) {
+          const applyFanCommand = async (targetHaMode, pct, spd) => {
+            if (updatingFromHA) return;
+            console.log(`[Matter Node: ${dev.friendlyName}] Fan command -> mode="${targetHaMode}", pct=${pct}%, spd=${spd}`);
+            dev.fanMode = targetHaMode;
+            if (info) info.fanMode = targetHaMode;
 
-          // 3. Native climate.set_fan_mode (if supported by the climate integration)
-          if (dev.hasNativeFanMode) {
-            try {
-              await this.haClient.callService('climate', 'set_fan_mode', dev.entityId, { fan_mode: targetHaMode });
-              return;
-            } catch (err) {
-              console.warn(`[Matter Node: ${dev.friendlyName}] climate.set_fan_mode failed:`, err.message);
-            }
-          }
-
-          // 4. Climate preset_mode fallback (e.g. low/medium/high/boost/turbo)
-          if (Array.isArray(dev.presetModes) && dev.presetModes.length > 0) {
-            const match = dev.presetModes.find((p) => p.toLowerCase() === targetHaMode?.toLowerCase()) ||
-              (targetHaMode === 'low' && dev.presetModes.find((p) => /low|quiet|silent|eco/i.test(p))) ||
-              (targetHaMode === 'high' && dev.presetModes.find((p) => /high|boost|turbo|max/i.test(p)));
-            if (match) {
+            // 1. Companion fan entity (if physical device exposes a linked fan in HA)
+            if (dev.companionFanEntity) {
               try {
-                await this.haClient.callService('climate', 'set_preset_mode', dev.entityId, { preset_mode: match });
+                if (pct !== null && pct !== undefined) {
+                  await this.haClient.callService('fan', 'set_percentage', dev.companionFanEntity, { percentage: pct });
+                } else {
+                  await this.haClient.callService('fan', 'set_preset_mode', dev.companionFanEntity, { preset_mode: targetHaMode });
+                }
                 return;
               } catch (err) {
-                console.warn(`[Matter Node: ${dev.friendlyName}] climate.set_preset_mode failed:`, err.message);
+                console.warn(`[Matter Node: ${dev.friendlyName}] Companion fan service call failed:`, err.message);
               }
             }
-          }
 
-          // 5. Try climate.set_fan_mode safely
-          try {
-            await this.haClient.callService('climate', 'set_fan_mode', dev.entityId, { fan_mode: targetHaMode });
-          } catch (err) {
-            console.warn(`[Matter Node: ${dev.friendlyName}] AC entity does not support climate.set_fan_mode and no companion fan entity was found: ${err.message}`);
-          }
-        };
+            // 2. Companion select entity for fan speed
+            if (dev.companionSelectFan) {
+              try {
+                await this.haClient.callService('select', 'select_option', dev.companionSelectFan, { option: targetHaMode });
+                return;
+              } catch (err) {
+                console.warn(`[Matter Node: ${dev.friendlyName}] Companion select service call failed:`, err.message);
+              }
+            }
 
-        if (endpoint.events?.fanControl) {
-          const fanModeEvent = endpoint.events.fanControl.events?.fanMode$Changed || endpoint.events.fanControl.events?.fanMode$Changing;
+            // 3. Native climate.set_fan_mode (if supported by the climate integration)
+            if (dev.hasNativeFanMode) {
+              try {
+                await this.haClient.callService('climate', 'set_fan_mode', dev.entityId, { fan_mode: targetHaMode });
+                return;
+              } catch (err) {
+                console.warn(`[Matter Node: ${dev.friendlyName}] climate.set_fan_mode failed:`, err.message);
+              }
+            }
+
+            // 4. Climate preset_mode fallback (e.g. low/medium/high/boost/turbo)
+            if (Array.isArray(dev.presetModes) && dev.presetModes.length > 0) {
+              const match = dev.presetModes.find((p) => p.toLowerCase() === targetHaMode?.toLowerCase()) ||
+                (targetHaMode === 'low' && dev.presetModes.find((p) => /low|quiet|silent|eco/i.test(p))) ||
+                (targetHaMode === 'high' && dev.presetModes.find((p) => /high|boost|turbo|max/i.test(p)));
+              if (match) {
+                try {
+                  await this.haClient.callService('climate', 'set_preset_mode', dev.entityId, { preset_mode: match });
+                  return;
+                } catch (err) {
+                  console.warn(`[Matter Node: ${dev.friendlyName}] climate.set_preset_mode failed:`, err.message);
+                }
+              }
+            }
+
+            // 5. Try climate.set_fan_mode safely
+            try {
+              await this.haClient.callService('climate', 'set_fan_mode', dev.entityId, { fan_mode: targetHaMode });
+            } catch (err) {
+              console.warn(`[Matter Node: ${dev.friendlyName}] AC entity does not support climate.set_fan_mode and no companion fan entity was found: ${err.message}`);
+            }
+          };
+
+          const fanModeEvent = endpoint.events.fanControl.fanMode$Changed || endpoint.events.fanControl.events?.fanMode$Changed || endpoint.events.fanControl.events?.fanMode$Changing;
           if (fanModeEvent) {
             fanModeEvent.on(async (newMode) => {
               if (updatingFromHA) return;
@@ -2543,12 +2701,12 @@ export class MatterManager {
             }, 100);
           };
 
-          const pctEvent = endpoint.events.fanControl.events?.percentSetting$Changing || endpoint.events.fanControl.events?.percentSetting$Changed;
+          const pctEvent = endpoint.events.fanControl.percentSetting$Changed || endpoint.events.fanControl.events?.percentSetting$Changing || endpoint.events.fanControl.events?.percentSetting$Changed;
           if (pctEvent) {
             pctEvent.on(handleSpeedPercentChange);
           }
 
-          const spdEvent = endpoint.events.fanControl.events?.speedSetting$Changing || endpoint.events.fanControl.events?.speedSetting$Changed;
+          const spdEvent = endpoint.events.fanControl.speedSetting$Changed || endpoint.events.fanControl.events?.speedSetting$Changing || endpoint.events.fanControl.events?.speedSetting$Changed;
           if (spdEvent) {
             spdEvent.on((spd) => {
               if (updatingFromHA || spd === null || spd === undefined) return;
@@ -2563,24 +2721,29 @@ export class MatterManager {
           }
         }
 
-        if (endpoint.events.thermostat.events.occupiedCoolingSetpoint$Changing) {
-          endpoint.events.thermostat.events.occupiedCoolingSetpoint$Changing.on((newCool) => {
-            if (updatingFromHA || !newCool) return;
-            const haTemp = convertMatterToTemperature(newCool, dev.tempUnit);
-            console.log(`[Matter Node: ${dev.friendlyName}] Cooling setpoint command: ${newCool} (HA: ${haTemp}°${dev.tempUnit})`);
+        // Cooling & Heating Setpoint changes (post-commit; triggered by both attribute writes and SetpointRaiseLower)
+        const coolSetpointEvent = tEvents?.occupiedCoolingSetpoint$Changed || tEvents?.events?.occupiedCoolingSetpoint$Changed;
+        if (coolSetpointEvent) {
+          coolSetpointEvent.on((newCool) => {
+            if (updatingFromHA || newCool === null || newCool === undefined) return;
+            const haTemp = snapTemperatureToStep(convertMatterToTemperature(newCool, dev.tempUnit), dev.targetTempStep);
+            console.log(`[Matter Node: ${dev.friendlyName}] Cooling setpoint command: ${newCool} (HA: ${haTemp}${dev.tempUnit})`);
             pendingSetpoints.cooling = haTemp;
-            info.targetTemp = haTemp;
+            dev.targetTemp = haTemp;
+            if (info) info.targetTemp = haTemp;
             sendSetpointsToHA();
           });
         }
 
-        if (endpoint.events.thermostat.events.occupiedHeatingSetpoint$Changing) {
-          endpoint.events.thermostat.events.occupiedHeatingSetpoint$Changing.on((newHeat) => {
-            if (updatingFromHA || !newHeat) return;
-            const haTemp = convertMatterToTemperature(newHeat, dev.tempUnit);
-            console.log(`[Matter Node: ${dev.friendlyName}] Heating setpoint command: ${newHeat} (HA: ${haTemp}°${dev.tempUnit})`);
+        const heatSetpointEvent = tEvents?.occupiedHeatingSetpoint$Changed || tEvents?.events?.occupiedHeatingSetpoint$Changed;
+        if (heatSetpointEvent) {
+          heatSetpointEvent.on((newHeat) => {
+            if (updatingFromHA || newHeat === null || newHeat === undefined) return;
+            const haTemp = snapTemperatureToStep(convertMatterToTemperature(newHeat, dev.tempUnit), dev.targetTempStep);
+            console.log(`[Matter Node: ${dev.friendlyName}] Heating setpoint command: ${newHeat} (HA: ${haTemp}${dev.tempUnit})`);
             pendingSetpoints.heating = haTemp;
-            info.targetTemp = haTemp;
+            dev.targetTemp = haTemp;
+            if (info) info.targetTemp = haTemp;
             sendSetpointsToHA();
           });
         }
@@ -2588,78 +2751,117 @@ export class MatterManager {
         updateFromHA = async (newDev) => {
           updatingFromHA = true;
           try {
-            if (newDev.currentTemp !== null && newDev.currentTemp !== undefined) {
+            const liveBounds = computeThermostatSetpointBounds(newDev);
+            const tUpdates = {};
+
+            if (newDev.currentTemp !== undefined) {
               const mLocal = convertTemperatureToMatter(newDev.currentTemp, newDev.tempUnit);
               if (endpoint.state.thermostat.localTemperature !== mLocal) {
-                await endpoint.set({ thermostat: { localTemperature: mLocal } });
-                info.currentTemp = newDev.currentTemp;
+                tUpdates.localTemperature = mLocal;
               }
+              if (info) info.currentTemp = newDev.currentTemp;
             }
 
             const targetMMode = haModeToMatterSystemMode(newDev.hvacMode);
             if (endpoint.state.thermostat.systemMode !== targetMMode) {
-              await endpoint.set({ thermostat: { systemMode: targetMMode } });
+              tUpdates.systemMode = targetMMode;
+            }
+            if (info) {
               info.hvacMode = newDev.hvacMode;
               info.isOn = newDev.hvacMode !== 'off';
+              info.hvacAction = newDev.hvacAction;
+              info.presetMode = newDev.presetMode ?? null;
             }
 
-            if (endpoint.state.onOff.onOff !== newDev.isOn) {
-              await endpoint.set({ onOff: { onOff: newDev.isOn } });
-              info.isOn = newDev.isOn;
+            const nextRunningState = haHvacActionToRunningState(newDev.hvacAction);
+            const curRunningState = endpoint.state.thermostat.thermostatRunningState || {};
+            if (
+              Boolean(curRunningState.heat) !== nextRunningState.heat ||
+              Boolean(curRunningState.cool) !== nextRunningState.cool ||
+              Boolean(curRunningState.fan) !== nextRunningState.fan
+            ) {
+              tUpdates.thermostatRunningState = nextRunningState;
             }
 
-            if (newDev.fanMode) {
-              const targetFM = haFanModeToMatter(newDev.fanMode);
-              const targetPct = haFanModeToPercent(newDev.fanMode, dev.fanModes);
-              const targetSpd = haFanModeToSpeed(newDev.fanMode, dev.fanModes);
-
-              const fcUpdates = {};
-              const currentM = endpoint.state?.fanControl?.fanMode;
-              if (currentM !== targetFM) fcUpdates.fanMode = targetFM;
-              if (endpoint.state?.fanControl?.percentSetting !== targetPct) {
-                fcUpdates.percentSetting = targetPct;
-                fcUpdates.percentCurrent = targetPct;
-              }
-              if (endpoint.state?.fanControl?.speedSetting !== targetSpd) {
-                fcUpdates.speedSetting = targetSpd;
-                fcUpdates.speedCurrent = targetSpd;
-              }
-
-              if (Object.keys(fcUpdates).length > 0) {
-                if (endpoint.state?.fanControl) {
-                  await endpoint.set({ fanControl: fcUpdates });
-                }
-                info.fanMode = newDev.fanMode;
+            if (dev.hasAuto && endpoint.state.thermostat.thermostatRunningMode !== undefined) {
+              const nextRunningMode = haHvacActionToRunningMode(newDev.hvacAction, newDev.hvacMode, dev);
+              if (endpoint.state.thermostat.thermostatRunningMode !== nextRunningMode) {
+                tUpdates.thermostatRunningMode = nextRunningMode;
               }
             }
 
             if (newDev.targetTemp !== null && newDev.targetTemp !== undefined) {
               const mVal = convertTemperatureToMatter(newDev.targetTemp, newDev.tempUnit);
-              if (newDev.hvacMode === 'heat' && dev.hasHeat) {
-                const clamped = Math.max(700, Math.min(3000, mVal));
-                if (endpoint.state.thermostat.occupiedHeatingSetpoint !== clamped) {
-                  await endpoint.set({ thermostat: { occupiedHeatingSetpoint: clamped } });
-                  info.targetTemp = newDev.targetTemp;
-                }
-              } else if (dev.hasCool) {
-                const clamped = Math.max(1600, Math.min(3200, mVal));
-                if (endpoint.state.thermostat.occupiedCoolingSetpoint !== clamped) {
-                  await endpoint.set({ thermostat: { occupiedCoolingSetpoint: clamped } });
-                  info.targetTemp = newDev.targetTemp;
+              if (mVal !== null) {
+                const applyHeat = dev.hasHeat && (!dev.hasCool || newDev.hvacMode === 'heat' || newDev.hvacMode === 'emergency_heat');
+                if (applyHeat) {
+                  const minH = endpoint.state.thermostat.minHeatSetpointLimit ?? liveBounds.heatMin;
+                  const maxH = endpoint.state.thermostat.maxHeatSetpointLimit ?? liveBounds.heatMax;
+                  const clamped = Math.max(minH, Math.min(maxH, mVal));
+                  if (endpoint.state.thermostat.occupiedHeatingSetpoint !== clamped) {
+                    tUpdates.occupiedHeatingSetpoint = clamped;
+                  }
+                  if (info) info.targetTemp = newDev.targetTemp;
+                } else if (dev.hasCool) {
+                  const minC = endpoint.state.thermostat.minCoolSetpointLimit ?? liveBounds.coolMin;
+                  const maxC = endpoint.state.thermostat.maxCoolSetpointLimit ?? liveBounds.coolMax;
+                  const clamped = Math.max(minC, Math.min(maxC, mVal));
+                  if (endpoint.state.thermostat.occupiedCoolingSetpoint !== clamped) {
+                    tUpdates.occupiedCoolingSetpoint = clamped;
+                  }
+                  if (info) info.targetTemp = newDev.targetTemp;
                 }
               }
             } else if (newDev.targetTempLow !== null && newDev.targetTempHigh !== null && dev.hasAuto) {
-              const mLow = Math.max(700, Math.min(3000, convertTemperatureToMatter(newDev.targetTempLow, newDev.tempUnit)));
-              let mHigh = Math.max(1600, Math.min(3200, convertTemperatureToMatter(newDev.targetTempHigh, newDev.tempUnit)));
-              if (mHigh < mLow + 150) mHigh = Math.min(3200, mLow + 150);
+              const rawLow = convertTemperatureToMatter(newDev.targetTempLow, newDev.tempUnit);
+              const rawHigh = convertTemperatureToMatter(newDev.targetTempHigh, newDev.tempUnit);
+              if (rawLow !== null && rawHigh !== null) {
+                const minH = endpoint.state.thermostat.minHeatSetpointLimit ?? liveBounds.heatMin;
+                const maxH = endpoint.state.thermostat.maxHeatSetpointLimit ?? liveBounds.heatMax;
+                const minC = endpoint.state.thermostat.minCoolSetpointLimit ?? liveBounds.coolMin;
+                const maxC = endpoint.state.thermostat.maxCoolSetpointLimit ?? liveBounds.coolMax;
+                const mLow = Math.max(minH, Math.min(maxH, rawLow));
+                let mHigh = Math.max(minC, Math.min(maxC, rawHigh));
+                if (mHigh < mLow + liveBounds.deadband) mHigh = Math.min(maxC, mLow + liveBounds.deadband);
 
-              const toSet = {};
-              if (endpoint.state.thermostat.occupiedHeatingSetpoint !== mLow) toSet.occupiedHeatingSetpoint = mLow;
-              if (endpoint.state.thermostat.occupiedCoolingSetpoint !== mHigh) toSet.occupiedCoolingSetpoint = mHigh;
-              if (Object.keys(toSet).length > 0) {
-                await endpoint.set({ thermostat: toSet });
-                info.targetTempLow = newDev.targetTempLow;
-                info.targetTempHigh = newDev.targetTempHigh;
+                if (endpoint.state.thermostat.occupiedHeatingSetpoint !== mLow) tUpdates.occupiedHeatingSetpoint = mLow;
+                if (endpoint.state.thermostat.occupiedCoolingSetpoint !== mHigh) tUpdates.occupiedCoolingSetpoint = mHigh;
+                if (info) {
+                  info.targetTempLow = newDev.targetTempLow;
+                  info.targetTempHigh = newDev.targetTempHigh;
+                }
+              }
+            }
+
+            if (Object.keys(tUpdates).length > 0) {
+              await endpoint.set({ thermostat: tUpdates });
+            }
+
+            if (includeOnOff && endpoint.state.onOff && endpoint.state.onOff.onOff !== newDev.isOn) {
+              await endpoint.set({ onOff: { onOff: newDev.isOn } });
+              if (info) info.isOn = newDev.isOn;
+            }
+
+            if (includeFanControl && newDev.fanMode && endpoint.state?.fanControl) {
+              const targetFM = haFanModeToMatter(newDev.fanMode);
+              const targetPct = haFanModeToPercent(newDev.fanMode, dev.fanModes);
+              const targetSpd = haFanModeToSpeed(newDev.fanMode, dev.fanModes);
+
+              const fcUpdates = {};
+              const currentM = endpoint.state.fanControl.fanMode;
+              if (currentM !== targetFM) fcUpdates.fanMode = targetFM;
+              if (endpoint.state.fanControl.percentSetting !== targetPct) {
+                fcUpdates.percentSetting = targetPct;
+                fcUpdates.percentCurrent = targetPct;
+              }
+              if (endpoint.state.fanControl.speedSetting !== targetSpd) {
+                fcUpdates.speedSetting = targetSpd;
+                fcUpdates.speedCurrent = targetSpd;
+              }
+
+              if (Object.keys(fcUpdates).length > 0) {
+                await endpoint.set({ fanControl: fcUpdates });
+                if (info) info.fanMode = newDev.fanMode;
               }
             }
           } finally {
@@ -3390,8 +3592,15 @@ export class MatterManager {
         isMoving: !!dev.isMoving,
         closureState: dev.closureState || null,
         lightType: dev.lightType || null,
+        climateKind: dev.climateKind || null,
+        hasFanSupport: !!dev.hasFanSupport,
         hvacMode: dev.hvacMode || null,
         hvacAction: dev.hvacAction || null,
+        presetMode: dev.presetMode || null,
+        presetModes: dev.presetModes || [],
+        minTemp: dev.minTemp ?? null,
+        maxTemp: dev.maxTemp ?? null,
+        targetTempStep: dev.targetTempStep ?? null,
         currentTemp: dev.currentTemp ?? null,
         targetTemp: dev.targetTemp ?? null,
         targetTempLow: dev.targetTempLow ?? null,
@@ -3628,22 +3837,27 @@ export class MatterManager {
 
     const activeEntry = this.nodes.get(deviceId);
 
-    // Update friendly name if changed in HA
-    const newFriendlyName = change.attributes?.friendly_name;
-    if (newFriendlyName && newFriendlyName !== dev.friendlyName) {
-      dev.friendlyName = newFriendlyName;
-      if (activeEntry) {
-        activeEntry.info.friendlyName = newFriendlyName;
-        try {
-          await activeEntry.node.set({
-            basicInformation: {
-              nodeLabel: newFriendlyName.slice(0, 32),
-              productName: newFriendlyName.slice(0, 32),
-              productLabel: newFriendlyName.slice(0, 64),
-            },
-          });
-        } catch (err) {
-          console.warn(`[Matter Node: ${newFriendlyName}] Could not update basicInformation:`, err.message);
+    // Update friendly name if changed in HA (only from primary entity)
+    const rawNewFriendlyName = entity_id === dev.entityId ? change.attributes?.friendly_name : null;
+    if (rawNewFriendlyName) {
+      const reg = this.haClient?.entityRegistry?.get(entity_id);
+      const regDeviceName = reg?.device_id ? this.haClient?.deviceRegistry?.get(reg.device_id)?.name : null;
+      const newFriendlyName = cleanDeviceFriendlyName(rawNewFriendlyName, regDeviceName);
+      if (newFriendlyName && newFriendlyName !== dev.friendlyName) {
+        dev.friendlyName = newFriendlyName;
+        if (activeEntry) {
+          activeEntry.info.friendlyName = newFriendlyName;
+          try {
+            await activeEntry.node.set({
+              basicInformation: {
+                nodeLabel: newFriendlyName.slice(0, 32),
+                productName: newFriendlyName.slice(0, 32),
+                productLabel: newFriendlyName.slice(0, 64),
+              },
+            });
+          } catch (err) {
+            console.warn(`[Matter Node: ${newFriendlyName}] Could not update basicInformation:`, err.message);
+          }
         }
       }
     }
@@ -3728,6 +3942,24 @@ export class MatterManager {
         }
         if (change.attributes?.hvac_action !== undefined) {
           dev.hvacAction = change.attributes.hvac_action;
+        }
+        if (change.attributes?.preset_mode !== undefined) {
+          dev.presetMode = change.attributes.preset_mode;
+        }
+        if (Array.isArray(change.attributes?.preset_modes)) {
+          dev.presetModes = change.attributes.preset_modes;
+        }
+        if (change.attributes?.temperature_unit || change.attributes?.unit_of_measurement) {
+          dev.tempUnit = change.attributes.temperature_unit || change.attributes.unit_of_measurement;
+        }
+        if (change.attributes?.min_temp !== undefined) {
+          dev.minTemp = change.attributes.min_temp;
+        }
+        if (change.attributes?.max_temp !== undefined) {
+          dev.maxTemp = change.attributes.max_temp;
+        }
+        if (change.attributes?.target_temp_step !== undefined) {
+          dev.targetTempStep = change.attributes.target_temp_step;
         }
         if (change.attributes?.fan_mode !== undefined) {
           dev.fanMode = change.attributes.fan_mode;
@@ -3819,6 +4051,13 @@ export class MatterManager {
       if (activeEntry) {
         result.push({
           ...activeEntry.info,
+          climateKind: activeEntry.info.climateKind ?? dev.climateKind ?? null,
+          hasFanSupport: activeEntry.info.hasFanSupport ?? !!dev.hasFanSupport,
+          presetMode: activeEntry.info.presetMode ?? dev.presetMode ?? null,
+          presetModes: activeEntry.info.presetModes ?? dev.presetModes ?? [],
+          minTemp: activeEntry.info.minTemp ?? dev.minTemp ?? null,
+          maxTemp: activeEntry.info.maxTemp ?? dev.maxTemp ?? null,
+          targetTempStep: activeEntry.info.targetTempStep ?? dev.targetTempStep ?? null,
           closureType: activeEntry.info.closureType ?? dev.closureType ?? null,
           isOpen: activeEntry.info.isOpen ?? !!dev.isOpen,
           isMoving: activeEntry.info.isMoving ?? !!dev.isMoving,
@@ -3857,8 +4096,15 @@ export class MatterManager {
           isMultiLight: !!dev.isMultiLight,
           channels: dev.channels || [],
           lightType: dev.lightType || null,
+          climateKind: dev.climateKind || null,
+          hasFanSupport: !!dev.hasFanSupport,
           hvacMode: dev.hvacMode || null,
           hvacAction: dev.hvacAction || null,
+          presetMode: dev.presetMode || null,
+          presetModes: dev.presetModes || [],
+          minTemp: dev.minTemp ?? null,
+          maxTemp: dev.maxTemp ?? null,
+          targetTempStep: dev.targetTempStep ?? null,
           currentTemp: dev.currentTemp ?? null,
           targetTemp: dev.targetTemp ?? null,
           targetTempLow: dev.targetTempLow ?? null,
@@ -3932,7 +4178,7 @@ export class MatterManager {
       if (dev.hvacMode !== 'off') {
         return await this.haClient.callService('climate', 'set_hvac_mode', dev.entityId, { hvac_mode: 'off' });
       } else {
-        const firstActiveMode = dev.supportedModes.find((m) => m !== 'off') || 'cool';
+        const firstActiveMode = dev.supportedModes.find((m) => m !== 'off') || (dev.hasHeat ? 'heat' : 'cool');
         return await this.haClient.callService('climate', 'set_hvac_mode', dev.entityId, { hvac_mode: firstActiveMode });
       }
     }

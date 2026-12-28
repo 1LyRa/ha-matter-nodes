@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.8.0] - 2026-12-28
+
+- **Dedicated Matter Thermostat (`0x0301`) Support for Google Home**:
+  - Automatically distinguishes dedicated thermostats (such as heating-only wall/boiler thermostats without fan control) from air conditioners (`climateKind: 'thermostat'` vs `'ac'`).
+  - Exposes pure thermostats as clean, spec-compliant Matter `ThermostatDevice` (`0x0301`) nodes with `ThermostatServer` (`Heating`/`Cooling`/`AutoMode` features as supported) and `ThermostatUserInterfaceConfigurationServer`, without attaching non-standard `OnOff` or `FanControl` server clusters or hijacking HA `preset_modes` as fan speeds. Air conditioners retain `OnOffServer` and `FanControlServer` for full backward compatibility.
+  - Reports live `thermostatRunningState` (`RelayStateBitmap`: `heat`, `cool`, `fan`) from Home Assistant `hvac_action` (e.g. `heating` / `idle` / `cooling`) and `thermostatRunningMode` when `AutoMode` is active, so Google Home reflects active heating/cooling status.
+  - Reads Home Assistant's `temperature_unit` attribute (falling back to `unit_of_measurement`), respects each thermostat's real `min_temp` / `max_temp` via `absMin/Max*SetpointLimit` and `min/max*SetpointLimit` (e.g. `5°C–35°C`), and snaps incoming Google Home temperature setpoints to `target_temp_step` (e.g. `0.5°C`).
+  - Syncs single-mode thermostat setpoints accurately even when the thermostat is currently `off`, listens on post-commit `$Changed` events (covering both direct attribute writes and `SetpointRaiseLower` commands), and cleans up debounce timers on node stop/reset.
+  - Preserves cleaned friendly names (e.g. `"Thermostat"` instead of `"Thermostat Thermostat"`) across live `state_changed` updates.
+- **Dashboard UI Enhancements**:
+  - Displays a dedicated `🌡️ Thermostat` badge, active `🔥 Heating` / `❄️ Cooling` status indicator, and `⚡ Preset` metric (instead of bogus Fan Mode) on thermostat cards.
+
 ## [1.7.9] - 2026-12-15
 
 - **Smart Plug & Switch State-Sync Fix**:

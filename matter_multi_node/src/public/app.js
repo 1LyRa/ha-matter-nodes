@@ -337,12 +337,15 @@ function computeCardsRenderKey(filtered, query) {
       qr: !!d.qrCodeDataUrl,
       code: d.manualPairingCode,
       isSubEntity: !!d.isSubEntity,
+      climateKind: d.climateKind,
+      hasFanSupport: !!d.hasFanSupport,
       curTemp: d.currentTemp,
       tgtTemp: d.targetTemp,
       tgtLow: d.targetTempLow,
       tgtHigh: d.targetTempHigh,
       hvacMode: d.hvacMode,
       hvacAction: d.hvacAction,
+      presetMode: d.presetMode,
       fanMode: d.fanMode,
       bri: d.brightness,
       ct: d.colorTemp,
@@ -453,7 +456,11 @@ function renderCard(dev) {
       typePill = '<span class="pill type-badge">Light</span>';
     }
   } else if (isClimate) {
-    typePill = '<span class="pill type-badge">Climate / AC</span>';
+    if (dev.climateKind === 'thermostat') {
+      typePill = '<span class="pill type-badge thermostat">🌡️ Thermostat</span>';
+    } else {
+      typePill = '<span class="pill type-badge">❄️ Climate / AC</span>';
+    }
   } else if (isClosure) {
     if (dev.closureType === 'gate') {
       typePill = '<span class="pill type-badge closure">🚪 Gate (Closure)</span>';
@@ -598,7 +605,13 @@ function renderCard(dev) {
     } else if (dev.targetTempLow !== null && dev.targetTempHigh !== null) {
       targetStr = `${dev.targetTempLow}° - ${dev.targetTempHigh}°`;
     }
-    const modeStr = dev.hvacAction ? `${dev.hvacAction}` : (dev.hvacMode || 'off');
+    const rawAction = String(dev.hvacAction || '').toLowerCase();
+    let modeStr = dev.hvacAction ? `${dev.hvacAction}` : (dev.hvacMode || 'off');
+    if (rawAction === 'heating' || rawAction === 'preheating') {
+      modeStr = `🔥 ${dev.hvacAction}`;
+    } else if (rawAction === 'cooling') {
+      modeStr = `❄️ ${dev.hvacAction}`;
+    }
 
     metricsHtml = `
       <div class="sensor-readings">
@@ -611,14 +624,19 @@ function renderCard(dev) {
           <span class="metric-value">🎯 ${targetStr}</span>
         </div>
         <div class="sensor-metric">
-          <span class="metric-label">HVAC Mode</span>
+          <span class="metric-label">${dev.climateKind === 'thermostat' ? 'Status' : 'HVAC Mode'}</span>
           <span class="metric-value" style="font-size: 0.95rem; text-transform: capitalize;">${escapeHtml(modeStr)}</span>
         </div>
         ${
-          dev.fanMode
+          dev.hasFanSupport && dev.fanMode
             ? `<div class="sensor-metric">
                 <span class="metric-label">Fan Mode</span>
                 <span class="metric-value" style="font-size: 0.95rem; text-transform: capitalize;">💨 ${escapeHtml(dev.fanMode)}</span>
+              </div>`
+            : dev.presetMode
+            ? `<div class="sensor-metric">
+                <span class="metric-label">Preset</span>
+                <span class="metric-value" style="font-size: 0.95rem; text-transform: capitalize;">⚡ ${escapeHtml(dev.presetMode)}</span>
               </div>`
             : ''
         }
@@ -770,7 +788,7 @@ function renderCard(dev) {
   } else {
     bodyContent = `
       <div class="unannounced-box">
-        <p>This ${isPurifier ? 'air purifier' : isFan ? 'fan' : isPump ? 'fountain / pump' : isClosure ? (dev.closureType === 'gate' ? 'gate' : dev.closureType === 'garage_door' ? 'garage door' : 'closure / barrier') : isSwitch ? 'switch' : isLight ? 'light' : isClimate ? 'thermostat / AC' : 'sensor'} is dormant. Announce it to allocate a Matter UDP port and pairing QR code.</p>
+        <p>This ${isPurifier ? 'air purifier' : isFan ? 'fan' : isPump ? 'fountain / pump' : isClosure ? (dev.closureType === 'gate' ? 'gate' : dev.closureType === 'garage_door' ? 'garage door' : 'closure / barrier') : isSwitch ? 'switch' : isLight ? 'light' : isClimate ? (dev.climateKind === 'thermostat' ? 'thermostat' : 'air conditioner') : 'sensor'} is dormant. Announce it to allocate a Matter UDP port and pairing QR code.</p>
         <button class="btn-announce" onclick="enableAnnouncement('${escapeHtml(dev.id)}', this)">
           ⚡ Announce as Matter Device
         </button>
