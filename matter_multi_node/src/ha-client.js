@@ -15,6 +15,8 @@ export class HAClient extends EventEmitter {
     this.states = new Map(); // entity_id -> state object
     this.entityRegistry = new Map(); // entity_id -> entity registry entry
     this.deviceRegistry = new Map(); // device_id -> device registry entry
+    this._bufferingEvents = false;
+    this._bufferedEvents = [];
   }
 
   start() {
@@ -31,6 +33,8 @@ export class HAClient extends EventEmitter {
       this.ws = null;
     }
     this.isConnected = false;
+    this._bufferingEvents = false;
+    this._bufferedEvents = [];
   }
 
   connect() {
@@ -64,6 +68,8 @@ export class HAClient extends EventEmitter {
     this.ws.on('close', (code, reason) => {
       console.warn(`[HA Client] WebSocket closed (code ${code}): ${reason || 'No reason'}`);
       this.isConnected = false;
+      this._bufferingEvents = false;
+      this._bufferedEvents = [];
       for (const [reqId, handler] of this.pendingRequests.entries()) {
         if (handler.timer) clearTimeout(handler.timer);
         handler.reject(new Error(`HA WebSocket closed before request ${reqId} completed`));
@@ -136,12 +142,17 @@ export class HAClient extends EventEmitter {
         if (newState) {
           this.states.set(entityId, newState);
           const isOn = newState.state === 'on';
-          this.emit('state_changed', {
+          const payload = {
             entity_id: entityId,
             state: isOn,
             raw_state: newState.state,
             attributes: newState.attributes || {},
-          });
+          };
+          if (this._bufferingEvents) {
+            this._bufferedEvents.push({ entityId, newState, payload });
+          } else {
+            this.emit('state_changed', payload);
+          }
         }
       }
       return;
@@ -149,15 +160,25 @@ export class HAClient extends EventEmitter {
   }
 
   async initSubscriptions() {
+    this._bufferingEvents = true;
+    this._bufferedEvents = [];
     try {
-      // 1. Fetch all states
+      // 1. Subscribe to state_changed BEFORE fetching get_states so no transitions
+      //    are missed while states and registries are being loaded.
+      await this.sendRequest({
+        type: 'subscribe_events',
+        event_type: 'state_changed',
+      });
+      console.log('[HA Client] Subscribed to state_changed events.');
+
+      // 2. Fetch all states
       const states = await this.sendRequest({ type: 'get_states' });
       for (const s of states) {
         this.states.set(s.entity_id, s);
       }
       console.log(`[HA Client] Loaded ${states.length} entity states from HA.`);
 
-      // 2. Fetch Entity Registry & Device Registry for accurate device grouping
+      // 3. Fetch Entity Registry & Device Registry for accurate device grouping
       this.entityRegistry.clear();
       this.deviceRegistry.clear();
       try {
@@ -184,15 +205,18 @@ export class HAClient extends EventEmitter {
         console.warn('[HA Client] Could not fetch device registry (falling back to heuristic naming):', err.message);
       }
 
-      this.emit('states_loaded', this.states);
+      // Overlay any state_changed events captured while states/registries loaded
+      const buffered = this._bufferedEvents;
+      this._bufferedEvents = [];
+      this._bufferingEvents = false;
+      for (const item of buffered) {
+        this.states.set(item.entityId, item.newState);
+      }
 
-      // 3. Subscribe to state changes
-      await this.sendRequest({
-        type: 'subscribe_events',
-        event_type: 'state_changed',
-      });
-      console.log('[HA Client] Subscribed to state_changed events.');
+      this.emit('states_loaded', this.states);
     } catch (err) {
+      this._bufferingEvents = false;
+      this._bufferedEvents = [];
       console.error('[HA Client] Error during initial setup:', err.message);
     }
   }

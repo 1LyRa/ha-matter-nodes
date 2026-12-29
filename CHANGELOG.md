@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.8.1] - 2026-12-29
+
+- **Outage & Reconnect Availability Recovery Fixes**:
+  - Subscribed to Home Assistant `state_changed` events before `get_states` in `HAClient.initSubscriptions()`, buffering and overlaying any events that arrive while states and registries load so recovery transitions are never missed on boot or reconnect.
+  - Updated `MatterManager.syncWithHAStates()` to reconcile `isAvailable`, `rawState`, and `setNodeOnlineState()` for already-created nodes on HA WebSocket reconnect, bringing stopped Matter nodes back online automatically when their entities recover.
+  - Tracked `desiredOnline` in `setNodeOnlineState()` and re-checked state in `start()`/`stop()` `finally` blocks so availability changes arriving mid-transition are never silently dropped.
+
 ## [1.8.0] - 2026-12-28
 
 - **Dedicated Matter Thermostat (`0x0301`) Support for Google Home**:

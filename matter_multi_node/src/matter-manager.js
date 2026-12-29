@@ -1886,12 +1886,17 @@ export class MatterManager {
     for (const [deviceId, dev] of this.discoveredDevices.entries()) {
       if (this.nodes.has(deviceId)) {
         const entry = this.nodes.get(deviceId);
-        await entry.updateFromHA(dev);
+        entry.info.isAvailable = dev.isAvailable !== false;
+        entry.info.rawState = dev.rawState || (dev.isOn ? 'on' : 'off');
+        await this.setNodeOnlineState(deviceId, entry, dev, dev.isAvailable !== false);
+        if (dev.isAvailable !== false) {
+          await entry.updateFromHA(dev);
+        }
         try {
           await entry.node.set({
             basicInformation: {
               hardwareVersionString: haVerString,
-              softwareVersionString: '1.8.0',
+              softwareVersionString: '1.8.1',
             },
           });
         } catch (_) {}
@@ -1994,7 +1999,7 @@ export class MatterManager {
           hardwareVersion: 1,
           hardwareVersionString: haVerString,
           softwareVersion: 1,
-          softwareVersionString: '1.8.0',
+          softwareVersionString: '1.8.1',
         },
       });
 
@@ -2006,7 +2011,7 @@ export class MatterManager {
             productName: dev.friendlyName.slice(0, 32),
             productLabel: dev.friendlyName.slice(0, 64),
             hardwareVersionString: haVerString,
-            softwareVersionString: '1.8.0',
+            softwareVersionString: '1.8.1',
           },
         });
       } catch (err) {
@@ -3645,6 +3650,7 @@ export class MatterManager {
         cleanup,
         offlineTimer: null,
         isTransitioning: false,
+        desiredOnline: dev.isAvailable !== false,
       };
 
       this.nodes.set(deviceId, activeEntry);
@@ -3777,6 +3783,8 @@ export class MatterManager {
   async setNodeOnlineState(deviceId, activeEntry, dev, shouldBeOnline) {
     if (!activeEntry || !activeEntry.node) return;
 
+    activeEntry.desiredOnline = Boolean(shouldBeOnline);
+
     const isCommissioned = Boolean(activeEntry.node.lifecycle.isCommissioned || activeEntry.info?.isCommissioned);
     if (!isCommissioned) {
       return;
@@ -3798,6 +3806,10 @@ export class MatterManager {
           console.warn(`[Matter Node: ${dev.friendlyName}] Error bringing node online:`, err.message);
         } finally {
           activeEntry.isTransitioning = false;
+          if (this.nodes.get(deviceId) === activeEntry && activeEntry.desiredOnline === false && activeEntry.node.lifecycle.isOnline) {
+            const latestDev = this.discoveredDevices.get(deviceId) || dev;
+            this.setNodeOnlineState(deviceId, activeEntry, latestDev, false);
+          }
         }
       }
     } else {
@@ -3809,10 +3821,11 @@ export class MatterManager {
 
       activeEntry.offlineTimer = setTimeout(async () => {
         activeEntry.offlineTimer = null;
+        if (this.nodes.get(deviceId) !== activeEntry) return;
         if (!activeEntry.node.lifecycle.isOnline || activeEntry.isTransitioning) return;
 
         const currentDev = this.discoveredDevices.get(deviceId) || dev;
-        if (currentDev.isAvailable) return;
+        if (activeEntry.desiredOnline || currentDev.isAvailable) return;
 
         activeEntry.isTransitioning = true;
         try {
@@ -3822,6 +3835,10 @@ export class MatterManager {
           console.warn(`[Matter Node: ${currentDev.friendlyName}] Error taking node offline:`, err.message);
         } finally {
           activeEntry.isTransitioning = false;
+          if (this.nodes.get(deviceId) === activeEntry && activeEntry.desiredOnline === true && !activeEntry.node.lifecycle.isOnline) {
+            const latestDev = this.discoveredDevices.get(deviceId) || currentDev;
+            this.setNodeOnlineState(deviceId, activeEntry, latestDev, true);
+          }
         }
       }, 10000);
     }
