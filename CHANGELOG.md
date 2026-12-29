@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.9.3] - 2026-12-29
+
+- **Preserve Purifier & Fan Preset Mode (`auto`) Across Power Cycles**:
+  - Tracked `lastActiveFanMode` on `purifier` and `fan` devices across state changes and Home Assistant reconnects (`syncWithHAStates`) so turning a purifier/fan off does not lose its active preset mode (such as `auto`, `sleep_wind`, or `natural_wind`).
+  - Added `setFanOrPurifierPower()` (used by Matter `onOff`, `fanMode: Off`/`On`, and dashboard web toggles) to pass `{ preset_mode }` on `fan.turn_on` when restoring non-speed presets like `auto`, preventing Home Assistant's Matter `fan` integration from writing a numeric `percentSetting` and knocking the purifier out of Auto mode.
+  - Fixed `FanControl.FanMode.Auto` handling on purifiers to resolve the entity's actual `preset_modes` casing (e.g. lowercase `'auto'` instead of hardcoded `'Auto'`) and check the boolean return value of `haClient.callService()` instead of relying on `try/catch`.
+  - Combined purifier `fanControl` attribute updates (`percentSetting`, `speedSetting`, `fanMode`) into a single atomic `endpoint.set()` call, synced `FanMode.Off` / `Low` / `Medium` / `High` / `Auto` accurately from Home Assistant, and added `fanDebounceTimer` cleanup on node shutdown.
+
 ## [1.9.2] - 2026-12-29
 
 - **Prevent Auxiliary Sub-Entity State Bleed into Parent Matter Devices**:

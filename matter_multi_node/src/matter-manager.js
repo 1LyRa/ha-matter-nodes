@@ -288,6 +288,51 @@ function haFanModesToMatterSequence(modes = []) {
   return FanControl.FanModeSequence.OffHigh;
 }
 
+function resolveFanPresetMode(presetModes = [], targetMode = null) {
+  if (!targetMode || !Array.isArray(presetModes) || presetModes.length === 0) return null;
+  const targetLower = String(targetMode).toLowerCase();
+  if (targetLower === 'off' || targetLower === 'none' || targetLower === 'unknown' || targetLower === 'unavailable') {
+    return null;
+  }
+  return presetModes.find((m) => String(m).toLowerCase() === targetLower) || null;
+}
+
+function shouldRestorePresetOnTurnOn(presetMode, percentage = null) {
+  if (!presetMode) return false;
+  const lower = String(presetMode).toLowerCase();
+  if (lower === 'off' || lower === 'none' || lower === 'unknown' || lower === 'unavailable') {
+    return false;
+  }
+  // For manual speed tiers (low/medium/high) when a numeric percentage is known,
+  // bare fan.turn_on preserves the exact speed percentage instead of snapping to the tier default.
+  // For non-speed presets (auto, sleep_wind, natural_wind, etc.), pass preset_mode explicitly
+  // so integrations like Matter Fan don't write percentSetting and exit auto/special modes.
+  if (percentage !== null && percentage !== undefined && (lower === 'low' || lower === 'medium' || lower === 'high')) {
+    return false;
+  }
+  return true;
+}
+
+function resolvePurifierMatterFanMode(isOn, fanMode, percentage = null) {
+  if (!isOn) return FanControl.FanMode.Off;
+  if (fanMode) {
+    const m = haFanModeToMatter(fanMode);
+    if (
+      m === FanControl.FanMode.Auto ||
+      m === FanControl.FanMode.Low ||
+      m === FanControl.FanMode.Medium ||
+      m === FanControl.FanMode.High
+    ) {
+      return m;
+    }
+  }
+  if (percentage !== null && percentage !== undefined) {
+    if (percentage <= 33) return FanControl.FanMode.Low;
+    if (percentage <= 66) return FanControl.FanMode.Medium;
+  }
+  return FanControl.FanMode.High;
+}
+
 function haFanModeToMatter(mode) {
   if (!mode) return FanControl.FanMode.Auto;
   const m = String(mode).toLowerCase();
@@ -1315,6 +1360,14 @@ export class MatterManager {
     this.lastStates = statesMap;
     console.log('[Matter Manager] Synchronizing entities and sensors with Home Assistant...');
 
+    const previousLastFanModes = new Map();
+    for (const [id, existing] of this.discoveredDevices.entries()) {
+      const remembered = existing?.lastActiveFanMode || existing?.fanMode;
+      if (remembered && String(remembered).toLowerCase() !== 'off') {
+        previousLastFanModes.set(id, remembered);
+      }
+    }
+
     this.entityToDeviceId.clear();
     this.discoveredDevices.clear();
 
@@ -1424,6 +1477,9 @@ export class MatterManager {
       const percentage = fanState?.attributes?.percentage ?? null;
       const presetModes = fanState?.attributes?.preset_modes || [];
       const fanMode = fanState?.attributes?.preset_mode || (autoEntity && statesMap.get(autoEntity)?.state === 'on' ? 'auto' : null);
+      const lastActiveFanMode = (fanMode && String(fanMode).toLowerCase() !== 'off')
+        ? fanMode
+        : (previousLastFanModes.get(primaryId) || null);
 
       const tempVal = tempEntity && !isNaN(parseFloat(statesMap.get(tempEntity)?.state)) ? parseFloat(statesMap.get(tempEntity).state) : null;
       const humidVal = humidEntity && !isNaN(parseFloat(statesMap.get(humidEntity)?.state)) ? parseFloat(statesMap.get(humidEntity).state) : null;
@@ -1469,6 +1525,7 @@ export class MatterManager {
         percentage,
         presetModes,
         fanMode,
+        lastActiveFanMode,
         temperature: tempVal,
         humidity: humidVal,
         pm25: pm25Val,
@@ -1713,6 +1770,9 @@ export class MatterManager {
         const percentage = stateObj.attributes?.percentage ?? null;
         const fanMode = stateObj.attributes?.preset_mode ?? null;
         const presetModes = stateObj.attributes?.preset_modes || [];
+        const lastActiveFanMode = (fanMode && String(fanMode).toLowerCase() !== 'off')
+          ? fanMode
+          : (previousLastFanModes.get(entityId) || null);
         const isSub = isChildOrAuxiliaryEntity(entityId, stateObj, reg, statesMap, this.haClient);
         const isAnnounced = this.enabledConfig[entityId]?.enabled === true || this.nodes.has(entityId);
 
@@ -1732,6 +1792,7 @@ export class MatterManager {
             entityStates,
             percentage,
             fanMode,
+            lastActiveFanMode,
             presetModes,
             entityId,
             isSubEntity: isSub,
@@ -2294,7 +2355,7 @@ export class MatterManager {
           await entry.node.set({
             basicInformation: {
               hardwareVersionString: haVerString,
-              softwareVersionString: '1.9.2',
+              softwareVersionString: '1.9.3',
             },
           });
         } catch (_) {}
@@ -2399,7 +2460,7 @@ export class MatterManager {
           hardwareVersion: 1,
           hardwareVersionString: haVerString,
           softwareVersion: 1,
-          softwareVersionString: '1.9.2',
+          softwareVersionString: '1.9.3',
         },
       });
 
@@ -2411,7 +2472,7 @@ export class MatterManager {
             productName: dev.friendlyName.slice(0, 32),
             productLabel: dev.friendlyName.slice(0, 64),
             hardwareVersionString: haVerString,
-            softwareVersionString: '1.9.2',
+            softwareVersionString: '1.9.3',
           },
         });
       } catch (err) {
@@ -3312,9 +3373,8 @@ export class MatterManager {
         const PurifierClass = AirPurifierDevice.with(...behaviors);
 
         const currentPct = dev.percentage ?? (dev.isOn ? 100 : 0);
-        const currentSpd = Math.max(1, Math.min(10, Math.round(currentPct / 10)));
-        const isAuto = dev.fanMode?.toLowerCase() === 'auto';
-        const currentFM = isAuto ? FanControl.FanMode.Auto : (dev.isOn ? FanControl.FanMode.High : FanControl.FanMode.Off);
+        const currentSpd = currentPct === 0 ? 0 : Math.max(1, Math.min(10, Math.round(currentPct / 10)));
+        const currentFM = resolvePurifierMatterFanMode(dev.isOn, dev.fanMode, currentPct);
 
         const epConfig = {
           id: 'purifier',
@@ -3389,17 +3449,19 @@ export class MatterManager {
 
         let haUpdateDepth = 0;
         let fanDebounceTimer = null;
+        cleanup = () => {
+          if (fanDebounceTimer) {
+            clearTimeout(fanDebounceTimer);
+            fanDebounceTimer = null;
+          }
+        };
 
         const sendPurifierPower = async (turnOn, _oldVal, context) => {
           if (haUpdateDepth > 0 || isLocalMatterContext(context)) return;
           console.log(`[Matter Node: ${dev.friendlyName}] Purifier power command: ${turnOn ? 'ON' : 'OFF'}`);
           dev.isOn = turnOn;
           if (info) info.isOn = turnOn;
-          if (dev.fanEntity) {
-            await this.haClient.setEntityState(dev.fanEntity, turnOn);
-          } else if (dev.powerEntity) {
-            await this.haClient.setEntityState(dev.powerEntity, turnOn);
-          }
+          await this.setFanOrPurifierPower(dev, turnOn);
         };
 
         const onOffEvent = endpoint.events.onOff?.events?.onOff$Changed || endpoint.events.onOff?.events?.onOff$Changing;
@@ -3458,16 +3520,24 @@ export class MatterManager {
               if (mode === FanControl.FanMode.Auto) {
                 console.log(`[Matter Node: ${dev.friendlyName}] Purifier fanMode: AUTO`);
                 if (dev.autoEntity) {
+                  dev.fanMode = 'auto';
+                  dev.lastActiveFanMode = 'auto';
+                  if (info) info.fanMode = 'auto';
                   await this.haClient.setEntityState(dev.autoEntity, true);
                 } else if (dev.fanEntity) {
-                  try {
-                    await this.haClient.callService('fan', 'set_preset_mode', dev.fanEntity, { preset_mode: 'Auto' });
-                  } catch (err) {
+                  const autoPreset = resolveFanPresetMode(dev.presetModes, 'auto') || 'auto';
+                  dev.fanMode = autoPreset;
+                  dev.lastActiveFanMode = autoPreset;
+                  if (info) info.fanMode = autoPreset;
+                  const ok = await this.haClient.callService('fan', 'set_preset_mode', dev.fanEntity, { preset_mode: autoPreset });
+                  if (!ok) {
                     await applyFanSpeed(50);
                   }
                 }
               } else if (mode === FanControl.FanMode.Off) {
                 await sendPurifierPower(false);
+              } else if (mode === FanControl.FanMode.On) {
+                await sendPurifierPower(true);
               }
             });
           }
@@ -3481,30 +3551,33 @@ export class MatterManager {
               if (info) info.isOn = newDev.isOn;
             }
 
-            if (newDev.percentage !== null && newDev.percentage !== undefined && endpoint.state?.fanControl) {
-              const spd = Math.max(1, Math.min(10, Math.round(newDev.percentage / 10)));
+            if (endpoint.state?.fanControl) {
               const fcUpdates = {};
-              if (endpoint.state.fanControl.percentSetting !== newDev.percentage) {
-                fcUpdates.percentSetting = newDev.percentage;
-                fcUpdates.percentCurrent = newDev.percentage;
+              if (newDev.percentage !== null && newDev.percentage !== undefined) {
+                const spd = newDev.percentage === 0 ? 0 : Math.max(1, Math.min(10, Math.round(newDev.percentage / 10)));
+                if (endpoint.state.fanControl.percentSetting !== newDev.percentage) {
+                  fcUpdates.percentSetting = newDev.percentage;
+                  fcUpdates.percentCurrent = newDev.percentage;
+                }
+                if (endpoint.state.fanControl.speedSetting !== spd) {
+                  fcUpdates.speedSetting = spd;
+                  fcUpdates.speedCurrent = spd;
+                }
               }
-              if (endpoint.state.fanControl.speedSetting !== spd) {
-                fcUpdates.speedSetting = spd;
-                fcUpdates.speedCurrent = spd;
+
+              const targetFM = resolvePurifierMatterFanMode(newDev.isOn, newDev.fanMode, newDev.percentage);
+              if (endpoint.state.fanControl.fanMode !== targetFM) {
+                fcUpdates.fanMode = targetFM;
               }
+
               if (Object.keys(fcUpdates).length > 0) {
                 await endpoint.set({ fanControl: fcUpdates });
-                if (info) info.percentage = newDev.percentage;
-              }
-            }
-
-            if (newDev.fanMode && endpoint.state?.fanControl) {
-              const targetFM = newDev.fanMode.toLowerCase() === 'auto'
-                ? FanControl.FanMode.Auto
-                : (newDev.isOn ? FanControl.FanMode.High : FanControl.FanMode.Off);
-              if (endpoint.state.fanControl.fanMode !== targetFM) {
-                await endpoint.set({ fanControl: { fanMode: targetFM } });
-                if (info) info.fanMode = newDev.fanMode;
+                if (info) {
+                  if (newDev.percentage !== null && newDev.percentage !== undefined) {
+                    info.percentage = newDev.percentage;
+                  }
+                  info.fanMode = newDev.fanMode;
+                }
               }
             }
 
@@ -3580,9 +3653,8 @@ export class MatterManager {
         );
 
         const currentPct = dev.percentage ?? (dev.isOn ? 100 : 0);
-        const currentSpd = Math.max(1, Math.min(10, Math.round(currentPct / 10)));
-        const isAuto = dev.fanMode?.toLowerCase() === 'auto';
-        const currentFM = isAuto ? FanControl.FanMode.Auto : (dev.isOn ? FanControl.FanMode.High : FanControl.FanMode.Off);
+        const currentSpd = currentPct === 0 ? 0 : Math.max(1, Math.min(10, Math.round(currentPct / 10)));
+        const currentFM = resolvePurifierMatterFanMode(dev.isOn, dev.fanMode, currentPct);
 
         const endpoint = await node.add(FanClass, {
           id: 'fan',
@@ -3601,6 +3673,12 @@ export class MatterManager {
 
         let haUpdateDepth = 0;
         let fanDebounceTimer = null;
+        cleanup = () => {
+          if (fanDebounceTimer) {
+            clearTimeout(fanDebounceTimer);
+            fanDebounceTimer = null;
+          }
+        };
 
         const onOffEvent = endpoint.events.onOff?.events?.onOff$Changed || endpoint.events.onOff?.events?.onOff$Changing;
         if (onOffEvent) {
@@ -3609,7 +3687,7 @@ export class MatterManager {
             console.log(`[Matter Node: ${dev.friendlyName}] Fan onOff command: ${newValue ? 'ON' : 'OFF'}`);
             dev.isOn = newValue;
             if (info) info.isOn = newValue;
-            await this.haClient.setEntityState(dev.entityId, newValue);
+            await this.setFanOrPurifierPower(dev, newValue);
           });
         }
 
@@ -4752,8 +4830,14 @@ export class MatterManager {
         if (change.attributes?.percentage !== undefined) {
           dev.percentage = change.attributes.percentage;
         }
+        if (Array.isArray(change.attributes?.preset_modes)) {
+          dev.presetModes = change.attributes.preset_modes;
+        }
         if (change.attributes?.preset_mode !== undefined) {
           dev.fanMode = change.attributes.preset_mode;
+          if (change.attributes.preset_mode && String(change.attributes.preset_mode).toLowerCase() !== 'off') {
+            dev.lastActiveFanMode = change.attributes.preset_mode;
+          }
         }
       } else if (entity_id === dev.powerEntity) {
         stateUpdated = true;
@@ -4762,6 +4846,7 @@ export class MatterManager {
         stateUpdated = true;
         if (change.state === true || change.raw_state === 'on') {
           dev.fanMode = 'auto';
+          dev.lastActiveFanMode = 'auto';
         }
       } else if (entity_id === dev.tempEntity) {
         const num = parseFloat(change.raw_state);
@@ -4810,8 +4895,14 @@ export class MatterManager {
         if (change.attributes?.percentage !== undefined) {
           dev.percentage = change.attributes.percentage;
         }
+        if (Array.isArray(change.attributes?.preset_modes)) {
+          dev.presetModes = change.attributes.preset_modes;
+        }
         if (change.attributes?.preset_mode !== undefined) {
           dev.fanMode = change.attributes.preset_mode;
+          if (change.attributes.preset_mode && String(change.attributes.preset_mode).toLowerCase() !== 'off') {
+            dev.lastActiveFanMode = change.attributes.preset_mode;
+          }
         }
       }
     } else if (dev.deviceKind === 'closure') {
@@ -4998,6 +5089,52 @@ export class MatterManager {
     });
   }
 
+  async setFanOrPurifierPower(dev, turnOn) {
+    if (!dev) return false;
+    const isPurifier = dev.deviceKind === 'purifier';
+    const fanTarget = isPurifier ? dev.fanEntity : dev.entityId;
+
+    if (!turnOn) {
+      if (dev.fanMode && String(dev.fanMode).toLowerCase() !== 'off') {
+        dev.lastActiveFanMode = dev.fanMode;
+      }
+      if (fanTarget) {
+        return await this.haClient.setEntityState(fanTarget, false);
+      }
+      if (isPurifier && dev.powerEntity) {
+        return await this.haClient.setEntityState(dev.powerEntity, false);
+      }
+      return false;
+    }
+
+    const desiredMode = dev.lastActiveFanMode || dev.fanMode;
+    const matchedPreset = shouldRestorePresetOnTurnOn(desiredMode, dev.percentage)
+      ? resolveFanPresetMode(dev.presetModes, desiredMode)
+      : null;
+
+    if (fanTarget) {
+      if (matchedPreset) {
+        dev.fanMode = matchedPreset;
+        return await this.haClient.setEntityState(fanTarget, true, { preset_mode: matchedPreset });
+      }
+      const ok = await this.haClient.setEntityState(fanTarget, true);
+      if (ok && isPurifier && dev.autoEntity && String(desiredMode || '').toLowerCase() === 'auto') {
+        await this.haClient.setEntityState(dev.autoEntity, true);
+      }
+      return ok;
+    }
+
+    if (isPurifier && dev.powerEntity) {
+      const ok = await this.haClient.setEntityState(dev.powerEntity, true);
+      if (ok && dev.autoEntity && String(desiredMode || '').toLowerCase() === 'auto') {
+        await this.haClient.setEntityState(dev.autoEntity, true);
+      }
+      return ok;
+    }
+
+    return false;
+  }
+
   async toggleFromWeb(deviceId, targetEntityId) {
     const dev = this.discoveredDevices.get(deviceId);
     if (!dev) return false;
@@ -5032,17 +5169,12 @@ export class MatterManager {
       }
     }
 
-    if (dev.deviceKind === 'purifier') {
+    if (dev.deviceKind === 'purifier' || dev.deviceKind === 'fan') {
       const targetState = !dev.isOn;
-      if (dev.fanEntity) {
-        return await this.haClient.setEntityState(dev.fanEntity, targetState);
-      } else if (dev.powerEntity) {
-        return await this.haClient.setEntityState(dev.powerEntity, targetState);
-      }
-      return false;
+      return await this.setFanOrPurifierPower(dev, targetState);
     }
 
-    if (dev.deviceKind === 'switch' || dev.deviceKind === 'light' || dev.deviceKind === 'pump' || dev.deviceKind === 'fan') {
+    if (dev.deviceKind === 'switch' || dev.deviceKind === 'light' || dev.deviceKind === 'pump') {
       const newState = !dev.isOn;
       return await this.haClient.setEntityState(dev.entityId, newState);
     }
