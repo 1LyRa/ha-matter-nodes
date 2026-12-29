@@ -13,6 +13,8 @@ import {
   FanDevice,
   ClosureDevice,
   ClosurePanelDevice,
+  RoboticVacuumCleanerDevice,
+  RoboticVacuumCleanerRequirements,
 } from '@matter/main/devices';
 import { PowerSourceServer } from '@matter/main/behaviors/power-source';
 import { OnOffServer } from '@matter/main/behaviors/on-off';
@@ -29,6 +31,10 @@ import { TemperatureMeasurementServer } from '@matter/main/behaviors/temperature
 import { RelativeHumidityMeasurementServer } from '@matter/main/behaviors/relative-humidity-measurement';
 import { ClosureControlServer } from '@matter/main/behaviors/closure-control';
 import { ClosureDimensionServer } from '@matter/main/behaviors/closure-dimension';
+import { RvcRunModeServer } from '@matter/main/behaviors/rvc-run-mode';
+import { RvcCleanModeServer } from '@matter/main/behaviors/rvc-clean-mode';
+import { ModeUtils } from '@matter/main/behaviors/mode-base';
+import { OperationalStateUtils } from '@matter/main/behaviors/operational-state';
 import {
   Thermostat,
   FanControl,
@@ -40,6 +46,11 @@ import {
   Pm10ConcentrationMeasurement,
   ClosureControl,
   ClosureDimension,
+  ModeBase,
+  OperationalState,
+  RvcRunMode,
+  RvcCleanMode,
+  RvcOperationalState,
 } from '@matter/main/clusters';
 import { StatusCode, StatusResponseError } from '@matter/main/types';
 import QRCode from 'qrcode';
@@ -72,6 +83,10 @@ function calculateDeviceAvailability(dev) {
   }
 
   if (dev.deviceKind === 'climate') {
+    return isStateAvailable(dev.entityStates.get(dev.entityId));
+  }
+
+  if (dev.deviceKind === 'vacuum') {
     return isStateAvailable(dev.entityStates.get(dev.entityId));
   }
 
@@ -656,6 +671,226 @@ function mapClosureStateToDimension(closureState, prevDimPos = null) {
     };
   }
   return { currentPos: null, targetPos: null };
+}
+
+function formatVacuumSelectOptionLabel(rawOption) {
+  const str = String(rawOption || '').trim();
+  if (!str) return '';
+  const lower = str.toLowerCase();
+  if (lower === 'vacuum') return 'Vacuum Only';
+  if (lower === 'mop') return 'Mop Only';
+  if (lower === 'vacuum_and_mop' || lower === 'vac_and_mop') return 'Vacuum & Mop';
+  if (lower === 'vacuum_then_mop' || lower === 'vac_then_mop') return 'Vacuum then Mop';
+  if (!str.includes('_')) return str;
+  return str
+    .split('_')
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ');
+}
+
+function inferRvcCleanModeTags(label, isFavorite = false, rawOption = '') {
+  const combined = `${label || ''} ${rawOption || ''}`.toLowerCase();
+  const tags = [];
+  const pushTag = (val) => {
+    if (!tags.some((t) => t.value === val)) {
+      tags.push({ value: val });
+    }
+  };
+
+  if (/vacuum[_\s-]*then[_\s-]*mop|vac[_\s-]*then[_\s-]*mop/i.test(combined)) {
+    pushTag(RvcCleanMode.ModeTag.VacuumThenMop);
+    pushTag(RvcCleanMode.ModeTag.Vacuum);
+    pushTag(RvcCleanMode.ModeTag.Mop);
+    return tags;
+  }
+
+  if (/\b(?:deep|max|intense|heavy|scrub|turbo|thorough)\b/i.test(combined)) {
+    pushTag(RvcCleanMode.ModeTag.DeepClean);
+  } else if (/\b(?:quick|fast|rapid|express|spot|light)\b/i.test(combined)) {
+    pushTag(RvcCleanMode.ModeTag.Quick);
+  } else if (/\b(?:quiet|silent|whisper|night|eco)\b/i.test(combined)) {
+    pushTag(RvcCleanMode.ModeTag.Quiet);
+  } else if (/\b(?:auto|regular|normal|standard|daily|default)\b/i.test(combined) || isFavorite) {
+    pushTag(RvcCleanMode.ModeTag.Auto);
+  }
+
+  const mentionsVacuum = /\bvac(?:uum)?\b/i.test(combined);
+  const mentionsMop = /\bmop(?:ping)?\b/i.test(combined);
+
+  if (mentionsVacuum && mentionsMop) {
+    pushTag(RvcCleanMode.ModeTag.Vacuum);
+    pushTag(RvcCleanMode.ModeTag.Mop);
+  } else if (mentionsMop && !mentionsVacuum) {
+    pushTag(RvcCleanMode.ModeTag.Mop);
+  } else if (mentionsVacuum && !mentionsMop) {
+    pushTag(RvcCleanMode.ModeTag.Vacuum);
+  } else {
+    pushTag(RvcCleanMode.ModeTag.Vacuum);
+    pushTag(RvcCleanMode.ModeTag.Mop);
+  }
+
+  return tags;
+}
+
+function buildVacuumCleanModes(favorites = [], cleaningModeOptions = []) {
+  const modes = [];
+  const usedLabels = new Set();
+  const usedTagKeys = new Set();
+
+  const makeUniqueLabel = (rawLabel, fallbackSuffix) => {
+    let base = String(rawLabel || '').trim().slice(0, 64);
+    if (!base) base = 'Clean';
+    if (!usedLabels.has(base.toLowerCase())) {
+      usedLabels.add(base.toLowerCase());
+      return base;
+    }
+    if (fallbackSuffix) {
+      const suffixed = `${base.slice(0, 64 - fallbackSuffix.length - 3)} (${fallbackSuffix})`;
+      if (!usedLabels.has(suffixed.toLowerCase())) {
+        usedLabels.add(suffixed.toLowerCase());
+        return suffixed;
+      }
+    }
+    let idx = 2;
+    while (usedLabels.has(`${base} ${idx}`.toLowerCase())) idx++;
+    const numbered = `${base.slice(0, 60)} ${idx}`;
+    usedLabels.add(numbered.toLowerCase());
+    return numbered;
+  };
+
+  const ensureDistinctTags = (tags, modeIdx) => {
+    const key = tags.map((t) => `${t.mfgCode ?? ''}:${t.value}`).sort().join(',');
+    if (!usedTagKeys.has(key)) {
+      usedTagKeys.add(key);
+      return tags;
+    }
+    const augmented = [...tags, { mfgCode: 0xfff1, value: 0x8000 + modeIdx }];
+    const augKey = augmented.map((t) => `${t.mfgCode ?? ''}:${t.value}`).sort().join(',');
+    usedTagKeys.add(augKey);
+    return augmented;
+  };
+
+  // 1. Add user-defined Favorites / Routines first (e.g. "Regular", "Deep")
+  if (Array.isArray(favorites)) {
+    for (const fav of favorites) {
+      if (!fav || (!fav.name && !fav.id)) continue;
+      const modeIdx = modes.length;
+      const label = makeUniqueLabel(fav.name || fav.id, 'Routine');
+      const rawTags = inferRvcCleanModeTags(label, true);
+      const modeTags = ensureDistinctTags(rawTags, modeIdx);
+      modes.push({
+        mode: modeIdx,
+        label,
+        modeTags,
+        kind: 'favorite',
+        favoriteId: fav.id || null,
+        buttonEntityId: fav.buttonEntityId || null,
+        haOption: null,
+      });
+    }
+  }
+
+  // 2. Add standard cleaning modes from companion select entity (e.g. select.roomba_prime_cleaning_mode)
+  if (Array.isArray(cleaningModeOptions)) {
+    for (const opt of cleaningModeOptions) {
+      const formatted = formatVacuumSelectOptionLabel(opt);
+      if (!formatted) continue;
+      const modeIdx = modes.length;
+      const label = makeUniqueLabel(formatted, 'Mode');
+      const rawTags = inferRvcCleanModeTags(formatted, false, opt);
+      const modeTags = ensureDistinctTags(rawTags, modeIdx);
+      modes.push({
+        mode: modeIdx,
+        label,
+        modeTags,
+        kind: 'select',
+        favoriteId: null,
+        buttonEntityId: null,
+        haOption: String(opt),
+      });
+    }
+  }
+
+  // 3. Ensure Matter SupportedModes minimum constraint (2 to 255 entries)
+  if (modes.length === 0) {
+    modes.push({
+      mode: 0,
+      label: makeUniqueLabel('Auto', 'Mode'),
+      modeTags: ensureDistinctTags([
+        { value: RvcCleanMode.ModeTag.Auto },
+        { value: RvcCleanMode.ModeTag.Vacuum },
+      ], 0),
+      kind: 'default',
+      favoriteId: null,
+      buttonEntityId: null,
+      haOption: null,
+    });
+  }
+  if (modes.length === 1) {
+    const modeIdx = modes.length;
+    modes.push({
+      mode: modeIdx,
+      label: makeUniqueLabel('Deep Clean', 'Mode'),
+      modeTags: ensureDistinctTags([
+        { value: RvcCleanMode.ModeTag.DeepClean },
+        { value: RvcCleanMode.ModeTag.Vacuum },
+      ], modeIdx),
+      kind: 'default',
+      favoriteId: null,
+      buttonEntityId: null,
+      haOption: null,
+    });
+  }
+
+  return modes.slice(0, 255);
+}
+
+function mapHaVacuumStateToMatter(rawState, attributes = {}, battery = null) {
+  const s = String(rawState || '').toLowerCase();
+  const statusAttr = String(attributes?.status || '').toLowerCase();
+  const midMissionRecharge = Boolean(attributes?.mid_mission_recharge);
+
+  let operationalState = RvcOperationalState.OperationalState.Stopped;
+  let runMode = 0; // 0 = Idle, 1 = Cleaning
+  let isActive = false;
+  let isError = false;
+
+  if (s === 'cleaning') {
+    operationalState = RvcOperationalState.OperationalState.Running;
+    runMode = 1;
+    isActive = true;
+  } else if (s === 'paused') {
+    operationalState = RvcOperationalState.OperationalState.Paused;
+    runMode = 1;
+    isActive = false;
+  } else if (s === 'returning') {
+    operationalState = RvcOperationalState.OperationalState.SeekingCharger;
+    runMode = midMissionRecharge ? 1 : 0;
+    isActive = true;
+  } else if (s === 'docked') {
+    const isCharging = statusAttr.includes('charg') || (battery !== null && !isNaN(battery) && Number(battery) < 100);
+    operationalState = isCharging
+      ? RvcOperationalState.OperationalState.Charging
+      : RvcOperationalState.OperationalState.Docked;
+    runMode = midMissionRecharge ? 1 : 0;
+    isActive = false;
+  } else if (s === 'charging') {
+    operationalState = RvcOperationalState.OperationalState.Charging;
+    runMode = midMissionRecharge ? 1 : 0;
+    isActive = false;
+  } else if (s === 'error') {
+    operationalState = RvcOperationalState.OperationalState.Error;
+    runMode = 0;
+    isActive = false;
+    isError = true;
+  } else {
+    operationalState = RvcOperationalState.OperationalState.Stopped;
+    runMode = 0;
+    isActive = false;
+  }
+
+  return { operationalState, runMode, isActive, isError };
 }
 
 function mapPm25ToMatterAirQuality(pm25, aqiState) {
@@ -1260,7 +1495,7 @@ export class MatterManager {
       // Track primary device affiliations from HA Entity Registry (excluding secondary/child entities)
       const reg = this.haClient?.entityRegistry?.get(entityId);
       const isSub = isChildOrAuxiliaryEntity(entityId, stateObj, reg, statesMap, this.haClient);
-      if (!isSub && (domain === 'switch' || domain === 'input_boolean' || domain === 'light' || domain === 'climate' || domain === 'cover' || domain === 'lock')) {
+      if (!isSub && (domain === 'switch' || domain === 'input_boolean' || domain === 'light' || domain === 'climate' || domain === 'cover' || domain === 'lock' || domain === 'vacuum')) {
         if (reg?.device_id) primaryDeviceIds.add(reg.device_id);
         primaryBaseIds.add(baseName);
       }
@@ -1543,6 +1778,166 @@ export class MatterManager {
             isSubEntity: isSub,
           });
           this.entityToDeviceId.set(entityId, entityId);
+        }
+      }
+
+      // 3d. Process Robotic Vacuum Cleaners (Matter RoboticVacuumCleanerDevice 0x0074)
+      if (domain === 'vacuum') {
+        if (this.entityToDeviceId.has(entityId)) {
+          continue;
+        }
+        const regDevice = reg?.device_id ? this.haClient?.deviceRegistry?.get(reg.device_id) : null;
+        const regDeviceName = regDevice?.name_by_user || regDevice?.name || null;
+        const rawFriendly = stateObj.attributes?.friendly_name || entityId;
+        const friendlyName = cleanDeviceFriendlyName(rawFriendly, regDeviceName);
+        const platform = reg?.platform || null;
+
+        // Discover companion entities on the same physical device (favorites, clean mode select, battery)
+        const favoriteButtonsById = new Map();
+        const extraFavoriteButtons = [];
+        let cleaningModeEntity = null;
+        let batteryEntity = null;
+
+        if (reg?.device_id && this.haClient?.entityRegistry) {
+          for (const [eId, eReg] of this.haClient.entityRegistry.entries()) {
+            if (eReg.device_id !== reg.device_id || eId === entityId) continue;
+            const eState = statesMap.get(eId);
+            if (!eState) continue;
+            const eDom = eId.split('.')[0];
+            const lowerEId = eId.toLowerCase();
+
+            if (eDom === 'button' && (lowerEId.includes('favorite') || eState.attributes?.favorite_id)) {
+              const favId = eState.attributes?.favorite_id || null;
+              if (favId) {
+                favoriteButtonsById.set(String(favId), eId);
+              } else {
+                extraFavoriteButtons.push({ entityId: eId, stateObj: eState });
+              }
+            } else if (eDom === 'select' && /(?:clean(?:ing)?_?mode|mop_?mode)/i.test(lowerEId)) {
+              if (!cleaningModeEntity || lowerEId.includes('cleaning_mode') || lowerEId.includes('clean_mode')) {
+                cleaningModeEntity = eId;
+              }
+            } else if (eDom === 'sensor') {
+              const dc = eState.attributes?.device_class || eReg.device_class || eReg.original_device_class;
+              if (
+                (dc === 'battery' || /_battery(?:_\d+)?$/i.test(lowerEId)) &&
+                !/voltage|type|state|status|charge_state/i.test(lowerEId) &&
+                !isNaN(parseFloat(eState.state))
+              ) {
+                batteryEntity = eId;
+              }
+            }
+          }
+        }
+
+        // Assemble favorites/routines list (from attributes.favorites + companion favorite buttons)
+        const favorites = [];
+        const seenFavIds = new Set();
+        const rawFavorites = Array.isArray(stateObj.attributes?.favorites) ? stateObj.attributes.favorites : [];
+        for (const fav of rawFavorites) {
+          if (!fav || (!fav.id && !fav.name)) continue;
+          const favId = fav.id ? String(fav.id) : null;
+          if (favId) seenFavIds.add(favId);
+          favorites.push({
+            id: favId,
+            name: String(fav.name || fav.id).trim(),
+            buttonEntityId: favId ? (favoriteButtonsById.get(favId) || null) : null,
+          });
+        }
+
+        for (const [favId, btnId] of favoriteButtonsById.entries()) {
+          if (seenFavIds.has(favId)) continue;
+          const btnState = statesMap.get(btnId);
+          const rawBtnName = btnState?.attributes?.friendly_name || btnId;
+          const extracted = rawBtnName.replace(/^.*?(?:favorite|routine)\s*[-–—:]\s*/i, '').trim() || rawBtnName;
+          favorites.push({
+            id: favId,
+            name: extracted,
+            buttonEntityId: btnId,
+          });
+        }
+
+        for (const item of extraFavoriteButtons) {
+          const rawBtnName = item.stateObj?.attributes?.friendly_name || item.entityId;
+          const extracted = rawBtnName.replace(/^.*?(?:favorite|routine)\s*[-–—:]\s*/i, '').trim() || rawBtnName;
+          favorites.push({
+            id: null,
+            name: extracted,
+            buttonEntityId: item.entityId,
+          });
+        }
+
+        const cleaningModeState = cleaningModeEntity ? statesMap.get(cleaningModeEntity) : null;
+        const cleaningModeOptions = Array.isArray(cleaningModeState?.attributes?.options)
+          ? cleaningModeState.attributes.options
+          : [];
+        const haCleanMode = cleaningModeState?.state && isStateAvailable(cleaningModeState.state)
+          ? cleaningModeState.state
+          : null;
+
+        const cleanModes = buildVacuumCleanModes(favorites, cleaningModeOptions);
+
+        // Preserve previously selected clean mode across HA reconnects if still valid
+        const existingNodeEntry = this.nodes.get(entityId);
+        let selectedCleanMode = 0;
+        if (existingNodeEntry?.info?.selectedCleanMode !== undefined && existingNodeEntry.info.selectedCleanMode !== null) {
+          if (cleanModes.some((m) => m.mode === existingNodeEntry.info.selectedCleanMode)) {
+            selectedCleanMode = existingNodeEntry.info.selectedCleanMode;
+          }
+        } else if (favorites.length === 0 && haCleanMode) {
+          const match = cleanModes.find((m) => m.haOption && m.haOption.toLowerCase() === haCleanMode.toLowerCase());
+          if (match) selectedCleanMode = match.mode;
+        }
+        const selectedCleanModeEntry = cleanModes.find((m) => m.mode === selectedCleanMode) || cleanModes[0];
+
+        let battery = null;
+        if (stateObj.attributes?.battery_level !== undefined && !isNaN(parseFloat(stateObj.attributes.battery_level))) {
+          battery = parseFloat(stateObj.attributes.battery_level);
+        } else if (batteryEntity) {
+          const batNum = parseFloat(statesMap.get(batteryEntity)?.state);
+          if (!isNaN(batNum)) battery = batNum;
+        }
+
+        const vacuumMapped = mapHaVacuumStateToMatter(stateObj.state, stateObj.attributes, battery);
+        const isAvailable = isStateAvailable(stateObj.state);
+
+        const entityStates = new Map();
+        entityStates.set(entityId, stateObj.state);
+        if (cleaningModeEntity) entityStates.set(cleaningModeEntity, cleaningModeState?.state);
+        if (batteryEntity) entityStates.set(batteryEntity, statesMap.get(batteryEntity)?.state);
+
+        this.discoveredDevices.set(entityId, {
+          id: entityId,
+          domain: 'vacuum',
+          deviceKind: 'vacuum',
+          platform,
+          friendlyName,
+          entityId,
+          cleaningModeEntity,
+          batteryEntity,
+          favorites,
+          cleanModes,
+          selectedCleanMode,
+          selectedCleanModeLabel: selectedCleanModeEntry?.label || 'Auto',
+          haCleanMode,
+          battery,
+          vacuumState: stateObj.state,
+          vacuumStatus: stateObj.attributes?.status || null,
+          midMissionRecharge: Boolean(stateObj.attributes?.mid_mission_recharge),
+          vacuumMapped,
+          isOn: vacuumMapped.isActive,
+          isAvailable,
+          rawState: stateObj.state,
+          entityStates,
+          isSubEntity: false,
+        });
+
+        this.entityToDeviceId.set(entityId, entityId);
+        if (cleaningModeEntity) {
+          this.entityToDeviceId.set(cleaningModeEntity, entityId);
+        }
+        if (batteryEntity) {
+          this.entityToDeviceId.set(batteryEntity, entityId);
         }
       }
 
@@ -1896,7 +2291,7 @@ export class MatterManager {
           await entry.node.set({
             basicInformation: {
               hardwareVersionString: haVerString,
-              softwareVersionString: '1.8.1',
+              softwareVersionString: '1.9.0',
             },
           });
         } catch (_) {}
@@ -1965,6 +2360,8 @@ export class MatterManager {
         primaryDeviceType = ThermostatDevice.deviceType;
       } else if (dev.deviceKind === 'closure') {
         primaryDeviceType = ClosureDevice.deviceType;
+      } else if (dev.deviceKind === 'vacuum') {
+        primaryDeviceType = RoboticVacuumCleanerDevice.deviceType;
       } else {
         primaryDeviceType = dev.tempEntity ? TemperatureSensorDevice.deviceType : HumiditySensorDevice.deviceType;
       }
@@ -1999,7 +2396,7 @@ export class MatterManager {
           hardwareVersion: 1,
           hardwareVersionString: haVerString,
           softwareVersion: 1,
-          softwareVersionString: '1.8.1',
+          softwareVersionString: '1.9.0',
         },
       });
 
@@ -2011,7 +2408,7 @@ export class MatterManager {
             productName: dev.friendlyName.slice(0, 32),
             productLabel: dev.friendlyName.slice(0, 64),
             hardwareVersionString: haVerString,
-            softwareVersionString: '1.8.1',
+            softwareVersionString: '1.9.0',
           },
         });
       } catch (err) {
@@ -3568,6 +3965,319 @@ export class MatterManager {
             }
           } catch (_) {}
         };
+      } else if (dev.deviceKind === 'vacuum') {
+        const haClient = this.haClient;
+        const cleanModes = Array.isArray(dev.cleanModes) && dev.cleanModes.length > 0
+          ? dev.cleanModes
+          : buildVacuumCleanModes(dev.favorites, []);
+        let selectedCleanModeId = cleanModes.some((m) => m.mode === dev.selectedCleanMode)
+          ? dev.selectedCleanMode
+          : cleanModes[0].mode;
+
+        const runSupportedModes = [
+          { label: 'Idle', mode: 0, modeTags: [{ value: RvcRunMode.ModeTag.Idle }] },
+          { label: 'Cleaning', mode: 1, modeTags: [{ value: RvcRunMode.ModeTag.Cleaning }] },
+        ];
+
+        const cleanSupportedModes = cleanModes.map((m) => ({
+          label: m.label,
+          mode: m.mode,
+          modeTags: m.modeTags,
+        }));
+
+        const operationalStateList = [
+          { operationalStateId: RvcOperationalState.OperationalState.Stopped },
+          { operationalStateId: RvcOperationalState.OperationalState.Running },
+          { operationalStateId: RvcOperationalState.OperationalState.Paused },
+          { operationalStateId: RvcOperationalState.OperationalState.Error },
+          { operationalStateId: RvcOperationalState.OperationalState.SeekingCharger },
+          { operationalStateId: RvcOperationalState.OperationalState.Charging },
+          { operationalStateId: RvcOperationalState.OperationalState.Docked },
+        ];
+
+        const startVacuumWithSelectedCleanMode = async () => {
+          const modeEntry = cleanModes.find((m) => m.mode === selectedCleanModeId) || cleanModes[0];
+          if (modeEntry?.kind === 'favorite') {
+            console.log(
+              `[Matter Node: ${dev.friendlyName}] Starting favorite routine "${modeEntry.label}" (${modeEntry.favoriteId || modeEntry.buttonEntityId})`
+            );
+            let ok = false;
+            if (modeEntry.favoriteId && (dev.platform === 'roomba_plus' || !modeEntry.buttonEntityId)) {
+              ok = await haClient.callService('roomba_plus', 'run_favorite', dev.entityId, {
+                favorite_id: modeEntry.favoriteId,
+              });
+            }
+            if (!ok && modeEntry.buttonEntityId) {
+              ok = await haClient.callService('button', 'press', modeEntry.buttonEntityId);
+            }
+            return ok;
+          }
+
+          if (modeEntry?.kind === 'select' && dev.cleaningModeEntity && modeEntry.haOption) {
+            console.log(
+              `[Matter Node: ${dev.friendlyName}] Setting clean mode "${modeEntry.haOption}" and starting vacuum`
+            );
+            await haClient.callService('select', 'select_option', dev.cleaningModeEntity, {
+              option: modeEntry.haOption,
+            });
+          } else {
+            console.log(`[Matter Node: ${dev.friendlyName}] Starting vacuum (${modeEntry?.label || 'default'})`);
+          }
+          return await haClient.callService('vacuum', 'start', dev.entityId);
+        };
+
+        class CustomRvcOperationalStateServer extends RoboticVacuumCleanerRequirements.RvcOperationalStateServer {
+          async pause() {
+            const check = OperationalStateUtils.assertRvcPause(this.state.operationalState);
+            if (check.commandResponseState.errorStateId !== OperationalState.ErrorState.NoError) {
+              return check;
+            }
+            this.state.operationalState = RvcOperationalState.OperationalState.Paused;
+            console.log(`[Matter Node: ${dev.friendlyName}] RVC OperationalState command: Pause`);
+            await haClient.callService('vacuum', 'pause', dev.entityId);
+            return {
+              commandResponseState: { errorStateId: OperationalState.ErrorState.NoError },
+            };
+          }
+
+          async resume() {
+            const check = OperationalStateUtils.assertRvcResume(this.state.operationalState);
+            if (check.commandResponseState.errorStateId !== OperationalState.ErrorState.NoError) {
+              return check;
+            }
+            const curRunMode = this.agent.get(CustomRvcRunModeServer).state.currentMode;
+            if (
+              (this.state.operationalState === RvcOperationalState.OperationalState.Docked ||
+                this.state.operationalState === RvcOperationalState.OperationalState.Charging) &&
+              curRunMode !== 1
+            ) {
+              return {
+                commandResponseState: { errorStateId: OperationalState.ErrorState.CommandInvalidInState },
+              };
+            }
+            this.state.operationalState = RvcOperationalState.OperationalState.Running;
+            console.log(`[Matter Node: ${dev.friendlyName}] RVC OperationalState command: Resume`);
+            await haClient.callService('vacuum', 'start', dev.entityId);
+            return {
+              commandResponseState: { errorStateId: OperationalState.ErrorState.NoError },
+            };
+          }
+
+          async goHome() {
+            if (this.state.operationalState === RvcOperationalState.OperationalState.SeekingCharger) {
+              return {
+                commandResponseState: { errorStateId: OperationalState.ErrorState.NoError },
+              };
+            }
+            const check = OperationalStateUtils.assertRvcGoHome(this.state.operationalState);
+            if (check.commandResponseState.errorStateId !== OperationalState.ErrorState.NoError) {
+              return check;
+            }
+            this.state.operationalState = RvcOperationalState.OperationalState.SeekingCharger;
+            console.log(`[Matter Node: ${dev.friendlyName}] RVC OperationalState command: GoHome`);
+            await haClient.callService('vacuum', 'return_to_base', dev.entityId);
+            return {
+              commandResponseState: { errorStateId: OperationalState.ErrorState.NoError },
+            };
+          }
+        }
+
+        class CustomRvcRunModeServer extends RvcRunModeServer {
+          async changeToMode({ newMode }) {
+            const validation = ModeUtils.assertModeChange(this.state.supportedModes, this.state.currentMode, newMode);
+            if (validation.status !== ModeBase.ModeChangeStatus.Success) {
+              return validation;
+            }
+            if (newMode === this.state.currentMode) {
+              return validation;
+            }
+
+            this.state.currentMode = newMode;
+            if (newMode === 1) {
+              // Cleaning started using whichever mode/routine is selected in RvcCleanMode
+              try {
+                this.agent.get(CustomRvcOperationalStateServer).state.operationalState =
+                  RvcOperationalState.OperationalState.Running;
+              } catch (_) {}
+              await startVacuumWithSelectedCleanMode();
+            } else {
+              // Switching to Idle stops cleaning and returns to dock
+              const rawLower = String(dev.rawState || '').toLowerCase();
+              try {
+                if (rawLower !== 'docked' && rawLower !== 'charging') {
+                  this.agent.get(CustomRvcOperationalStateServer).state.operationalState =
+                    RvcOperationalState.OperationalState.SeekingCharger;
+                }
+              } catch (_) {}
+              console.log(`[Matter Node: ${dev.friendlyName}] RVC RunMode command: Idle (returning to base)`);
+              if (rawLower !== 'docked' && rawLower !== 'charging') {
+                await haClient.callService('vacuum', 'return_to_base', dev.entityId);
+              }
+            }
+            return { status: ModeBase.ModeChangeStatus.Success, statusText: '' };
+          }
+        }
+
+        class CustomRvcCleanModeServer extends RvcCleanModeServer {
+          async changeToMode({ newMode }) {
+            const validation = ModeUtils.assertModeChange(this.state.supportedModes, this.state.currentMode, newMode);
+            if (validation.status !== ModeBase.ModeChangeStatus.Success) {
+              return validation;
+            }
+            const modeEntry = cleanModes.find((m) => m.mode === newMode);
+            this.state.currentMode = newMode;
+            selectedCleanModeId = newMode;
+            dev.selectedCleanMode = newMode;
+            dev.selectedCleanModeLabel = modeEntry?.label || String(newMode);
+            if (info) {
+              info.selectedCleanMode = newMode;
+              info.selectedCleanModeLabel = dev.selectedCleanModeLabel;
+            }
+
+            console.log(
+              `[Matter Node: ${dev.friendlyName}] RVC CleanMode selected: "${dev.selectedCleanModeLabel}" (mode=${newMode}, kind=${modeEntry?.kind || 'default'})`
+            );
+
+            // Standard Matter flow: picking a favorite only selects it; Start (RvcRunMode -> Cleaning) runs it.
+            // If a HA select-backed clean mode is picked, sync the HA select option immediately.
+            if (modeEntry?.kind === 'select' && dev.cleaningModeEntity && modeEntry.haOption) {
+              await haClient.callService('select', 'select_option', dev.cleaningModeEntity, {
+                option: modeEntry.haOption,
+              });
+            }
+
+            return { status: ModeBase.ModeChangeStatus.Success, statusText: '' };
+          }
+        }
+
+        const hasBattery = dev.battery !== null && dev.battery !== undefined && !isNaN(dev.battery);
+        const rvcBehaviors = [
+          CustomRvcRunModeServer,
+          CustomRvcCleanModeServer,
+          CustomRvcOperationalStateServer,
+        ];
+        if (hasBattery) {
+          rvcBehaviors.push(PowerSourceServer.with('Battery'));
+        }
+
+        const VacuumClass = RoboticVacuumCleanerDevice.with(...rvcBehaviors);
+        const initialMapped = dev.vacuumMapped || mapHaVacuumStateToMatter(dev.rawState, {}, dev.battery);
+
+        const rvcConfig = {
+          id: 'vacuum',
+          rvcRunMode: {
+            supportedModes: runSupportedModes,
+            currentMode: initialMapped.runMode,
+          },
+          rvcCleanMode: {
+            supportedModes: cleanSupportedModes,
+            currentMode: selectedCleanModeId,
+          },
+          rvcOperationalState: {
+            phaseList: null,
+            currentPhase: null,
+            operationalStateList,
+            operationalState: initialMapped.operationalState,
+            operationalError: {
+              errorStateId: initialMapped.isError
+                ? RvcOperationalState.ErrorState.UnableToCompleteOperation
+                : RvcOperationalState.ErrorState.NoError,
+            },
+          },
+        };
+
+        if (hasBattery) {
+          rvcConfig.powerSource = {
+            batPercentRemaining: convertBatteryToMatter(dev.battery),
+            status: 1,
+            order: 0,
+            description: 'Battery',
+          };
+        }
+
+        const endpoint = await node.add(VacuumClass, rvcConfig);
+        endpoints.vacuum = endpoint;
+
+        updateFromHA = async (newDev) => {
+          const next = newDev.vacuumMapped || mapHaVacuumStateToMatter(newDev.rawState, {
+            status: newDev.vacuumStatus,
+            mid_mission_recharge: newDev.midMissionRecharge,
+          }, newDev.battery);
+
+          const prevRunMode = endpoint.state.rvcRunMode.currentMode;
+          const prevOpState = endpoint.state.rvcOperationalState.operationalState;
+
+          if (prevRunMode !== next.runMode) {
+            await endpoint.set({
+              rvcRunMode: { currentMode: next.runMode },
+            });
+          }
+
+          const opUpdates = {};
+          if (prevOpState !== next.operationalState) {
+            opUpdates.operationalState = next.operationalState;
+          }
+          const targetErrId = next.isError
+            ? RvcOperationalState.ErrorState.UnableToCompleteOperation
+            : RvcOperationalState.ErrorState.NoError;
+          if (endpoint.state.rvcOperationalState.operationalError?.errorStateId !== targetErrId) {
+            opUpdates.operationalError = { errorStateId: targetErrId };
+          }
+          if (Object.keys(opUpdates).length > 0) {
+            await endpoint.set({ rvcOperationalState: opUpdates });
+          }
+
+          // Only sync RvcCleanMode from HA select when explicitly flagged (so user's selected Favorite is preserved)
+          if (newDev._syncCleanModeFromSelect && newDev.haCleanMode) {
+            newDev._syncCleanModeFromSelect = false;
+            const match = cleanModes.find(
+              (m) => m.kind === 'select' && m.haOption && m.haOption.toLowerCase() === String(newDev.haCleanMode).toLowerCase()
+            );
+            if (match && endpoint.state.rvcCleanMode.currentMode !== match.mode) {
+              selectedCleanModeId = match.mode;
+              newDev.selectedCleanMode = match.mode;
+              newDev.selectedCleanModeLabel = match.label;
+              await endpoint.set({ rvcCleanMode: { currentMode: match.mode } });
+            }
+          }
+
+          if (hasBattery && endpoint.state.powerSource && newDev.battery !== null && newDev.battery !== undefined) {
+            const mBat = convertBatteryToMatter(newDev.battery);
+            if (endpoint.state.powerSource.batPercentRemaining !== mBat) {
+              await endpoint.set({ powerSource: { batPercentRemaining: mBat } });
+            }
+          }
+
+          if (info) {
+            info.isOn = next.isActive;
+            info.vacuumState = newDev.vacuumState || newDev.rawState;
+            info.rawState = newDev.rawState;
+            info.selectedCleanMode = selectedCleanModeId;
+            info.selectedCleanModeLabel = (cleanModes.find((m) => m.mode === selectedCleanModeId) || cleanModes[0])?.label || 'Auto';
+            info.battery = newDev.battery;
+          }
+
+          // Emit mandatory OperationCompletion event when a cleaning run completes
+          try {
+            const wasActive =
+              prevRunMode === 1 ||
+              prevOpState === RvcOperationalState.OperationalState.Running ||
+              prevOpState === RvcOperationalState.OperationalState.SeekingCharger;
+            const nowFinished =
+              next.runMode === 0 &&
+              (next.operationalState === RvcOperationalState.OperationalState.Docked ||
+                next.operationalState === RvcOperationalState.OperationalState.Charging ||
+                next.operationalState === RvcOperationalState.OperationalState.Stopped);
+            if (wasActive && nowFinished) {
+              await endpoint.act((agent) => {
+                agent.rvcOperationalState.events.operationCompletion.emit(
+                  { completionErrorCode: next.isError ? RvcOperationalState.ErrorState.UnableToCompleteOperation : 0 },
+                  agent.context
+                );
+              });
+            }
+          } catch (_) {}
+        };
       }
 
       const pairingCodes = node.state.commissioning.pairingCodes || {};
@@ -3619,6 +4329,11 @@ export class MatterManager {
         airQuality: dev.airQuality ?? null,
         hepaFilter: dev.hepaFilter ?? null,
         carbonFilter: dev.carbonFilter ?? null,
+        vacuumState: dev.vacuumState || null,
+        cleanModes: (dev.cleanModes || []).map((m) => ({ mode: m.mode, label: m.label, kind: m.kind })),
+        selectedCleanMode: dev.selectedCleanMode ?? null,
+        selectedCleanModeLabel: dev.selectedCleanModeLabel || null,
+        favorites: (dev.favorites || []).map((f) => ({ id: f.id, name: f.name })),
         port,
         discriminator,
         passcode: this.config.passcode,
@@ -4051,6 +4766,46 @@ export class MatterManager {
         activeEntry.info.isOn = nextClosure.isOpen;
         activeEntry.info.rawState = dev.rawState;
       }
+    } else if (dev.deviceKind === 'vacuum') {
+      if (entity_id === dev.entityId) {
+        dev.vacuumState = change.raw_state;
+        if (change.attributes?.status !== undefined) {
+          dev.vacuumStatus = change.attributes.status;
+        }
+        if (change.attributes?.mid_mission_recharge !== undefined) {
+          dev.midMissionRecharge = Boolean(change.attributes.mid_mission_recharge);
+        }
+        if (change.attributes?.battery_level !== undefined && !isNaN(parseFloat(change.attributes.battery_level))) {
+          dev.battery = parseFloat(change.attributes.battery_level);
+        }
+        dev.vacuumMapped = mapHaVacuumStateToMatter(
+          dev.vacuumState,
+          { status: dev.vacuumStatus, mid_mission_recharge: dev.midMissionRecharge },
+          dev.battery
+        );
+        dev.isOn = dev.vacuumMapped.isActive;
+      } else if (entity_id === dev.batteryEntity) {
+        const numVal = parseFloat(change.raw_state);
+        if (!isNaN(numVal)) {
+          dev.battery = numVal;
+          dev.vacuumMapped = mapHaVacuumStateToMatter(
+            dev.vacuumState,
+            { status: dev.vacuumStatus, mid_mission_recharge: dev.midMissionRecharge },
+            dev.battery
+          );
+        }
+      } else if (entity_id === dev.cleaningModeEntity) {
+        if (isStateAvailable(change.raw_state) && change.raw_state !== dev.haCleanMode) {
+          dev.haCleanMode = change.raw_state;
+          dev._syncCleanModeFromSelect = true;
+        }
+      }
+      if (activeEntry?.info) {
+        activeEntry.info.vacuumState = dev.vacuumState;
+        activeEntry.info.isOn = dev.isOn;
+        activeEntry.info.battery = dev.battery;
+        activeEntry.info.rawState = dev.rawState;
+      }
     }
 
     // Update live Matter node if active and online
@@ -4090,6 +4845,11 @@ export class MatterManager {
           airQuality: activeEntry.info.airQuality ?? dev.airQuality ?? null,
           hepaFilter: activeEntry.info.hepaFilter ?? dev.hepaFilter ?? null,
           carbonFilter: activeEntry.info.carbonFilter ?? dev.carbonFilter ?? null,
+          vacuumState: activeEntry.info.vacuumState ?? dev.vacuumState ?? null,
+          cleanModes: activeEntry.info.cleanModes ?? (dev.cleanModes || []).map((m) => ({ mode: m.mode, label: m.label, kind: m.kind })),
+          selectedCleanMode: activeEntry.info.selectedCleanMode ?? dev.selectedCleanMode ?? null,
+          selectedCleanModeLabel: activeEntry.info.selectedCleanModeLabel ?? dev.selectedCleanModeLabel ?? null,
+          favorites: activeEntry.info.favorites ?? (dev.favorites || []).map((f) => ({ id: f.id, name: f.name })),
           isCommissioned: !!activeEntry.node.lifecycle.isCommissioned,
           isOnline: !!activeEntry.node.lifecycle.isOnline,
           isAvailable: activeEntry.info.isAvailable ?? (dev.isAvailable !== false),
@@ -4135,6 +4895,11 @@ export class MatterManager {
           airQuality: dev.airQuality ?? null,
           hepaFilter: dev.hepaFilter ?? null,
           carbonFilter: dev.carbonFilter ?? null,
+          vacuumState: dev.vacuumState || null,
+          cleanModes: (dev.cleanModes || []).map((m) => ({ mode: m.mode, label: m.label, kind: m.kind })),
+          selectedCleanMode: dev.selectedCleanMode ?? null,
+          selectedCleanModeLabel: dev.selectedCleanModeLabel || null,
+          favorites: (dev.favorites || []).map((f) => ({ id: f.id, name: f.name })),
           port: savedConfig?.port || null,
           discriminator: savedConfig?.discriminator || null,
           passcode: this.config.passcode,
@@ -4223,6 +4988,32 @@ export class MatterManager {
         return await this.haClient.callService('cover', wantOpen ? 'open_cover' : 'close_cover', dev.entityId);
       }
       return false;
+    }
+
+    if (dev.deviceKind === 'vacuum') {
+      const s = String(dev.vacuumState || dev.rawState || '').toLowerCase();
+      if (s === 'cleaning' || s === 'returning') {
+        return await this.haClient.callService('vacuum', 'return_to_base', dev.entityId);
+      }
+      const modeEntry = (dev.cleanModes || []).find((m) => m.mode === dev.selectedCleanMode) || dev.cleanModes?.[0];
+      if (modeEntry?.kind === 'favorite') {
+        let ok = false;
+        if (modeEntry.favoriteId && (dev.platform === 'roomba_plus' || !modeEntry.buttonEntityId)) {
+          ok = await this.haClient.callService('roomba_plus', 'run_favorite', dev.entityId, {
+            favorite_id: modeEntry.favoriteId,
+          });
+        }
+        if (!ok && modeEntry.buttonEntityId) {
+          ok = await this.haClient.callService('button', 'press', modeEntry.buttonEntityId);
+        }
+        return ok;
+      }
+      if (modeEntry?.kind === 'select' && dev.cleaningModeEntity && modeEntry.haOption) {
+        await this.haClient.callService('select', 'select_option', dev.cleaningModeEntity, {
+          option: modeEntry.haOption,
+        });
+      }
+      return await this.haClient.callService('vacuum', 'start', dev.entityId);
     }
 
     return false;

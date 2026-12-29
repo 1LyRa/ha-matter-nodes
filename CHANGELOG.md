@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.9.0] - 2026-12-29
+
+- **Matter Robotic Vacuum Cleaner (`0x0074`) & Routine Support in `RvcCleanMode`**:
+  - Added `vacuum` to default `filter_domains` (`config.yaml` and `src/config.js`) and full discovery/grouping for Home Assistant `vacuum.*` entities (suppressing vacuum internal sensors from cluttering the Sensors tab).
+  - Exposes vacuums as standalone Matter `RoboticVacuumCleanerDevice` (`0x0074`) nodes with `RvcRunModeServer` (`0x0054`), `RvcCleanModeServer` (`0x0055`), `RvcOperationalStateServer` (`0x0061`, with mandatory `OperationCompletion` event plus `Pause`, `Resume`, and `GoHome`), and optional `PowerSourceServer` (`Battery`) when numeric battery level is available.
+  - Automatically discovers saved routines/favorites (e.g. `roomba_plus` `attributes.favorites` such as **Regular** and **Deep**, plus companion `button.*favorite*` entities) and companion clean mode selects (e.g. `select.roomba_prime_cleaning_mode`), exposing them together in `RvcCleanMode.supportedModes` with deduplicated labels and Matter semantic `ModeTag`s (`Auto`, `DeepClean`, `Vacuum`, `Mop`, `VacuumThenMop`, etc.).
+  - Implements standard Matter two-step flow: selecting a routine or clean mode in `RvcCleanMode` stores the chosen mode without auto-starting; starting via `RvcRunMode` (`Idle` → `Cleaning`) runs the selected favorite via `roomba_plus.run_favorite` (with `button.press` fallback) or applies the selected HA clean mode and calls `vacuum.start`. Switching `RvcRunMode` back to `Idle` or invoking `GoHome` calls `vacuum.return_to_base`.
+- **Dashboard UI Enhancements**:
+  - Added a **Vacuums** filter tab with live count badge and `🤖 Robot Vacuum (RVC)` cards displaying live status, selected Clean Mode, discovered Routines, battery (when available), and Start / Return to Dock controls.
+
 ## [1.8.1] - 2026-12-29
 
 - **Outage & Reconnect Availability Recovery Fixes**:

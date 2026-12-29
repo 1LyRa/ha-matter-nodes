@@ -33,6 +33,7 @@ const countSwitches = document.getElementById('countSwitches');
 const countLights = document.getElementById('countLights');
 const countClimate = document.getElementById('countClimate');
 const countClosures = document.getElementById('countClosures');
+const countVacuums = document.getElementById('countVacuums');
 const countSensors = document.getElementById('countSensors');
 const countActive = document.getElementById('countActive');
 const countInactive = document.getElementById('countInactive');
@@ -283,6 +284,7 @@ async function fetchNodes() {
     const lightCount = allDevices.filter((d) => d.deviceKind === 'light').length;
     const climateCount = allDevices.filter((d) => d.deviceKind === 'climate' || d.deviceKind === 'purifier' || d.deviceKind === 'fan').length;
     const closureCount = allDevices.filter((d) => d.deviceKind === 'closure').length;
+    const vacuumCount = allDevices.filter((d) => d.deviceKind === 'vacuum').length;
     const sensorCount = allDevices.filter((d) => d.deviceKind === 'sensor').length;
     const activeCount = allDevices.filter((d) => d.isAnnounced).length;
     const inactiveCount = allDevices.length - activeCount;
@@ -292,6 +294,7 @@ async function fetchNodes() {
     if (countLights) countLights.textContent = lightCount;
     if (countClimate) countClimate.textContent = climateCount;
     if (countClosures) countClosures.textContent = closureCount;
+    if (countVacuums) countVacuums.textContent = vacuumCount;
     countSensors.textContent = sensorCount;
     countActive.textContent = activeCount;
     countInactive.textContent = inactiveCount;
@@ -309,6 +312,7 @@ function getFilteredDevices(query) {
     if (activeTab === 'light' && dev.deviceKind !== 'light') return false;
     if (activeTab === 'climate' && dev.deviceKind !== 'climate' && dev.deviceKind !== 'purifier' && dev.deviceKind !== 'fan') return false;
     if (activeTab === 'closure' && dev.deviceKind !== 'closure') return false;
+    if (activeTab === 'vacuum' && dev.deviceKind !== 'vacuum') return false;
     if (activeTab === 'sensor' && dev.deviceKind !== 'sensor') return false;
     if (activeTab === 'active' && !dev.isAnnounced) return false;
     if (activeTab === 'inactive' && dev.isAnnounced) return false;
@@ -364,6 +368,11 @@ function computeCardsRenderKey(filtered, query) {
       closureType: d.closureType,
       isOpen: !!d.isOpen,
       isMoving: !!d.isMoving,
+      vacuumState: d.vacuumState,
+      selectedCleanMode: d.selectedCleanMode,
+      selectedCleanModeLabel: d.selectedCleanModeLabel,
+      cleanModesCount: Array.isArray(d.cleanModes) ? d.cleanModes.length : 0,
+      favCount: Array.isArray(d.favorites) ? d.favorites.length : 0,
       isMultiLight: !!d.isMultiLight,
       channels: d.channels ? d.channels.map((c) => ({ id: c.id, isOn: c.isOn, bri: c.brightness })) : [],
     })),
@@ -422,6 +431,7 @@ function renderCard(dev) {
   const isPurifier = dev.deviceKind === 'purifier';
   const isFan = dev.deviceKind === 'fan';
   const isClosure = dev.deviceKind === 'closure';
+  const isVacuum = dev.deviceKind === 'vacuum';
   const isSensor = dev.deviceKind === 'sensor';
   const isPaired = dev.isCommissioned;
   const isAvailable = dev.isAvailable !== false;
@@ -475,6 +485,8 @@ function renderCard(dev) {
     } else {
       typePill = '<span class="pill type-badge closure">🚧 Barrier (Closure)</span>';
     }
+  } else if (isVacuum) {
+    typePill = '<span class="pill type-badge vacuum">🤖 Robot Vacuum (RVC)</span>';
   } else if (isSensor) {
     if (dev.isSubSensor) {
       typePill = '<span class="pill type-badge" style="opacity: 0.85;">Sensor</span>';
@@ -735,6 +747,56 @@ function renderCard(dev) {
         </div>
       </div>
     `;
+  } else if (isVacuum) {
+    const vState = String(dev.vacuumState || dev.rawState || 'unknown').toLowerCase();
+    let statusLabel = vState;
+    if (!isAvailable) statusLabel = 'Unavailable';
+    else if (vState === 'cleaning') statusLabel = '🧹 Cleaning';
+    else if (vState === 'paused') statusLabel = '⏸️ Paused';
+    else if (vState === 'returning') statusLabel = '🔌 Returning';
+    else if (vState === 'docked') statusLabel = '🏠 Docked';
+    else if (vState === 'charging') statusLabel = '⚡ Charging';
+    else if (vState === 'error') statusLabel = '⚠️ Error';
+    else if (vState === 'idle') statusLabel = '⏹️ Idle';
+
+    const favNames = Array.isArray(dev.favorites) && dev.favorites.length > 0
+      ? dev.favorites.map((f) => f.name).filter(Boolean).join(', ')
+      : null;
+    const modeCount = Array.isArray(dev.cleanModes) ? dev.cleanModes.length : 0;
+
+    metricsHtml = `
+      <div class="sensor-readings">
+        <div class="sensor-metric">
+          <span class="metric-label">Status</span>
+          <span class="metric-value" style="font-size: 0.95rem; text-transform: capitalize;">${escapeHtml(statusLabel)}</span>
+        </div>
+        <div class="sensor-metric">
+          <span class="metric-label">Clean Mode</span>
+          <span class="metric-value" style="font-size: 0.95rem;">✨ ${escapeHtml(dev.selectedCleanModeLabel || 'Auto')}</span>
+        </div>
+        ${
+          favNames
+            ? `<div class="sensor-metric">
+                <span class="metric-label">Routines</span>
+                <span class="metric-value" style="font-size: 0.85rem;">${escapeHtml(favNames)}</span>
+              </div>`
+            : modeCount > 0
+            ? `<div class="sensor-metric">
+                <span class="metric-label">Clean Modes</span>
+                <span class="metric-value" style="font-size: 0.95rem;">${modeCount}</span>
+              </div>`
+            : ''
+        }
+        ${
+          dev.battery !== null && dev.battery !== undefined
+            ? `<div class="sensor-metric">
+                <span class="metric-label">Battery</span>
+                <span class="metric-value">🔋 ${dev.battery}%</span>
+              </div>`
+            : ''
+        }
+      </div>
+    `;
   }
 
   // Body content: Announced vs Unannounced
@@ -788,7 +850,7 @@ function renderCard(dev) {
   } else {
     bodyContent = `
       <div class="unannounced-box">
-        <p>This ${isPurifier ? 'air purifier' : isFan ? 'fan' : isPump ? 'fountain / pump' : isClosure ? (dev.closureType === 'gate' ? 'gate' : dev.closureType === 'garage_door' ? 'garage door' : 'closure / barrier') : isSwitch ? 'switch' : isLight ? 'light' : isClimate ? (dev.climateKind === 'thermostat' ? 'thermostat' : 'air conditioner') : 'sensor'} is dormant. Announce it to allocate a Matter UDP port and pairing QR code.</p>
+        <p>This ${isPurifier ? 'air purifier' : isFan ? 'fan' : isPump ? 'fountain / pump' : isVacuum ? 'robot vacuum cleaner' : isClosure ? (dev.closureType === 'gate' ? 'gate' : dev.closureType === 'garage_door' ? 'garage door' : 'closure / barrier') : isSwitch ? 'switch' : isLight ? 'light' : isClimate ? (dev.climateKind === 'thermostat' ? 'thermostat' : 'air conditioner') : 'sensor'} is dormant. Announce it to allocate a Matter UDP port and pairing QR code.</p>
         <button class="btn-announce" onclick="enableAnnouncement('${escapeHtml(dev.id)}', this)">
           ⚡ Announce as Matter Device
         </button>
@@ -855,6 +917,20 @@ function renderCard(dev) {
       <div class="footer-actions">
         <button class="btn-toggle ${!isAvailable ? 'disabled' : (isOpen ? 'active' : '')}" ${!isAvailable ? 'disabled title="Device is offline in Home Assistant"' : `onclick="toggleDevice('${escapeHtml(dev.id)}')"`}>
           ${!isAvailable ? 'Offline' : (isOpen ? 'Close' : 'Open')}
+        </button>
+      </div>
+    `;
+  } else if (isVacuum) {
+    const vState = String(dev.vacuumState || dev.rawState || 'unknown').toLowerCase();
+    const isRunning = (vState === 'cleaning' || vState === 'returning') && isAvailable;
+    footerContent = `
+      <div class="state-indicator">
+        <span class="state-dot ${!isAvailable ? 'offline' : (isRunning ? 'on' : '')}"></span>
+        <span>HA State: ${!isAvailable ? 'UNAVAILABLE' : vState.toUpperCase()}</span>
+      </div>
+      <div class="footer-actions">
+        <button class="btn-toggle ${!isAvailable ? 'disabled' : (isRunning ? 'active' : '')}" ${!isAvailable ? 'disabled title="Device is offline in Home Assistant"' : `onclick="toggleDevice('${escapeHtml(dev.id)}')"`}>
+          ${!isAvailable ? 'Offline' : (isRunning ? 'Return to Dock' : 'Start')}
         </button>
       </div>
     `;

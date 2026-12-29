@@ -31,6 +31,9 @@ Google Home frequently fails or corrupts device states when importing large Matt
   - Dimmable Lights (Matter `DimmableLight`, 0–255 to 1–254 level translation)
   - Color Temperature Lights (Matter `ColorTemperatureLight`, Mireds / Kelvin support)
   - Full Color RGB / Spectrum Lights (Matter `ExtendedColorLight`, CIE 1931 XY coordinates)
+- **Robot Vacuum Cleaners**: `vacuum.*`
+  - Matter `RoboticVacuumCleanerDevice` (`0x0074`) with `RvcRunMode`, `RvcCleanMode`, and `RvcOperationalState` (`Pause`, `Resume`, `GoHome`, `OperationCompletion`)
+  - Automatically exposes saved routines/favorites (e.g. Roomba Plus favorites) alongside cleaning modes in `RvcCleanMode` using standard Matter flow (pick clean mode, then start)
 - **Switches & Booleans**: `switch.*`, `input_boolean.*` (Matter `OnOffPlugInUnit`)
 - **Temperature Sensors**: `sensor.*_temperature` (Matter `TemperatureSensor`, supports °C and °F)
 - **Humidity Sensors**: `sensor.*_humidity` (Matter `HumiditySensor`)
