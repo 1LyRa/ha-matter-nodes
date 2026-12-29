@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.9.2] - 2026-12-29
+
+- **Prevent Auxiliary Sub-Entity State Bleed into Parent Matter Devices**:
+  - Added strict `entity_id === dev.entityId` guards in `handleHAStateChange()` for `climate`, `light`, `fan`, and `closure` devices so auxiliary sub-entities on the same Home Assistant device (such as thermostat Child Lock / Frost Protection config switches mapped via `findParentDeviceId`) cannot overwrite the parent device's `hvacMode`, `isOn`, or `closureState` (fixing thermostats showing as `Off` in Google Home whenever an auxiliary switch like Child Lock reported `off`).
+  - Only triggers `enqueueNodeSync()` when a state change actually matched an entity mapped to the Matter node's attributes, avoiding redundant syncs from unrelated sub-entities.
+
 ## [1.9.1] - 2026-12-29
 
 - **Prevent Reload State-Sync Echoes & Spurious `unavailable` Writes to Home Assistant**:

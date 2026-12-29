@@ -2294,7 +2294,7 @@ export class MatterManager {
           await entry.node.set({
             basicInformation: {
               hardwareVersionString: haVerString,
-              softwareVersionString: '1.9.1',
+              softwareVersionString: '1.9.2',
             },
           });
         } catch (_) {}
@@ -2399,7 +2399,7 @@ export class MatterManager {
           hardwareVersion: 1,
           hardwareVersionString: haVerString,
           softwareVersion: 1,
-          softwareVersionString: '1.9.1',
+          softwareVersionString: '1.9.2',
         },
       });
 
@@ -2411,7 +2411,7 @@ export class MatterManager {
             productName: dev.friendlyName.slice(0, 32),
             productLabel: dev.friendlyName.slice(0, 64),
             hardwareVersionString: haVerString,
-            softwareVersionString: '1.9.1',
+            softwareVersionString: '1.9.2',
           },
         });
       } catch (err) {
@@ -4635,9 +4635,11 @@ export class MatterManager {
       return;
     }
 
-    // Update discovered state
+    // Update discovered state (only from entities that actually map to device attributes; ignore unrelated auxiliary sub-entities)
+    let stateUpdated = false;
     if (dev.deviceKind === 'switch' || dev.deviceKind === 'pump') {
       if (entity_id === dev.entityId) {
+        stateUpdated = true;
         dev.isOn = change.state === true || change.raw_state === 'on';
         if (activeEntry?.info) {
           activeEntry.info.isOn = dev.isOn;
@@ -4648,6 +4650,7 @@ export class MatterManager {
       if (dev.isMultiLight && Array.isArray(dev.channels)) {
         const ch = dev.channels.find((c) => c.entityId === entity_id);
         if (ch) {
+          stateUpdated = true;
           ch.isOn = change.state;
           if (change.attributes?.brightness !== undefined) ch.brightness = change.attributes.brightness;
           if (change.attributes?.color_temp_kelvin !== undefined && change.attributes.color_temp_kelvin !== null) {
@@ -4656,9 +4659,10 @@ export class MatterManager {
             ch.colorTemp = change.attributes.color_temp;
           }
           if (change.attributes?.xy_color !== undefined) ch.xyColor = change.attributes.xy_color;
+          dev.isOn = dev.channels.some((c) => c.isOn);
         }
-        dev.isOn = dev.channels.some((c) => c.isOn);
-      } else {
+      } else if (entity_id === dev.entityId) {
+        stateUpdated = true;
         dev.isOn = change.state;
         if (change.attributes?.brightness !== undefined) {
           dev.brightness = change.attributes.brightness;
@@ -4674,6 +4678,7 @@ export class MatterManager {
       }
     } else if (dev.deviceKind === 'climate') {
       if (dev.companionFanEntity === entity_id) {
+        stateUpdated = true;
         if (change.attributes?.preset_mode !== undefined) {
           dev.fanMode = change.attributes.preset_mode;
         } else if (change.attributes?.percentage !== undefined) {
@@ -4681,9 +4686,11 @@ export class MatterManager {
         }
       } else if (dev.companionSelectFan === entity_id) {
         if (change.raw_state) {
+          stateUpdated = true;
           dev.fanMode = change.raw_state;
         }
-      } else {
+      } else if (entity_id === dev.entityId) {
+        stateUpdated = true;
         dev.hvacMode = change.raw_state;
         dev.isOn = dev.hvacMode !== 'off';
         if (change.attributes?.current_temperature !== undefined) {
@@ -4729,14 +4736,18 @@ export class MatterManager {
     } else if (dev.deviceKind === 'sensor') {
       const numVal = parseFloat(change.raw_state);
       if (entity_id === dev.tempEntity) {
+        stateUpdated = true;
         dev.temperature = isNaN(numVal) ? null : numVal;
       } else if (entity_id === dev.humidEntity) {
+        stateUpdated = true;
         dev.humidity = isNaN(numVal) ? null : numVal;
       } else if (entity_id === dev.batEntity) {
+        stateUpdated = true;
         dev.battery = isNaN(numVal) ? null : numVal;
       }
     } else if (dev.deviceKind === 'purifier') {
       if (entity_id === dev.fanEntity) {
+        stateUpdated = true;
         dev.isOn = change.state === true || change.raw_state === 'on';
         if (change.attributes?.percentage !== undefined) {
           dev.percentage = change.attributes.percentage;
@@ -4745,55 +4756,83 @@ export class MatterManager {
           dev.fanMode = change.attributes.preset_mode;
         }
       } else if (entity_id === dev.powerEntity) {
+        stateUpdated = true;
         dev.isOn = change.state === true || change.raw_state === 'on';
       } else if (entity_id === dev.autoEntity) {
+        stateUpdated = true;
         if (change.state === true || change.raw_state === 'on') {
           dev.fanMode = 'auto';
         }
       } else if (entity_id === dev.tempEntity) {
         const num = parseFloat(change.raw_state);
-        if (!isNaN(num)) dev.temperature = num;
+        if (!isNaN(num)) {
+          stateUpdated = true;
+          dev.temperature = num;
+        }
       } else if (entity_id === dev.humidEntity) {
         const num = parseFloat(change.raw_state);
-        if (!isNaN(num)) dev.humidity = num;
+        if (!isNaN(num)) {
+          stateUpdated = true;
+          dev.humidity = num;
+        }
       } else if (entity_id === dev.pm25Entity) {
         const num = parseFloat(change.raw_state);
-        if (!isNaN(num)) dev.pm25 = num;
+        if (!isNaN(num)) {
+          stateUpdated = true;
+          dev.pm25 = num;
+        }
       } else if (entity_id === dev.pm10Entity) {
         const num = parseFloat(change.raw_state);
-        if (!isNaN(num)) dev.pm10 = num;
+        if (!isNaN(num)) {
+          stateUpdated = true;
+          dev.pm10 = num;
+        }
       } else if (entity_id === dev.aqiEntity) {
+        stateUpdated = true;
         dev.airQuality = change.raw_state;
       } else if (entity_id === dev.hepaEntity) {
         const val = parseFilterLife(change);
-        if (val !== null) dev.hepaFilter = val;
+        if (val !== null) {
+          stateUpdated = true;
+          dev.hepaFilter = val;
+        }
       } else if (entity_id === dev.carbonEntity) {
         const val = parseFilterLife(change);
-        if (val !== null) dev.carbonFilter = val;
+        if (val !== null) {
+          stateUpdated = true;
+          dev.carbonFilter = val;
+        }
       }
     } else if (dev.deviceKind === 'fan') {
-      dev.isOn = change.state === true || change.raw_state === 'on';
-      if (change.attributes?.percentage !== undefined) {
-        dev.percentage = change.attributes.percentage;
-      }
-      if (change.attributes?.preset_mode !== undefined) {
-        dev.fanMode = change.attributes.preset_mode;
+      if (entity_id === dev.entityId) {
+        stateUpdated = true;
+        dev.isOn = change.state === true || change.raw_state === 'on';
+        if (change.attributes?.percentage !== undefined) {
+          dev.percentage = change.attributes.percentage;
+        }
+        if (change.attributes?.preset_mode !== undefined) {
+          dev.fanMode = change.attributes.preset_mode;
+        }
       }
     } else if (dev.deviceKind === 'closure') {
-      const nextClosure = mapHaStateToClosure(dev.domain, change.raw_state);
-      dev.closureState = nextClosure;
-      dev.isOpen = nextClosure.isOpen;
-      dev.isMoving = nextClosure.isMoving;
-      dev.isOn = nextClosure.isOpen;
-      if (activeEntry?.info) {
-        activeEntry.info.closureState = nextClosure;
-        activeEntry.info.isOpen = nextClosure.isOpen;
-        activeEntry.info.isMoving = nextClosure.isMoving;
-        activeEntry.info.isOn = nextClosure.isOpen;
-        activeEntry.info.rawState = dev.rawState;
+      if (entity_id === dev.entityId) {
+        stateUpdated = true;
+        const nextClosure = mapHaStateToClosure(dev.domain, change.raw_state);
+        dev.closureState = nextClosure;
+        dev.isOpen = nextClosure.isOpen;
+        dev.isMoving = nextClosure.isMoving;
+        dev.isOn = nextClosure.isOpen;
+        if (activeEntry?.info) {
+          activeEntry.info.closureState = nextClosure;
+          activeEntry.info.isOpen = nextClosure.isOpen;
+          activeEntry.info.isMoving = nextClosure.isMoving;
+          activeEntry.info.isOn = nextClosure.isOpen;
+          activeEntry.info.rawState = dev.rawState;
+        }
       }
     } else if (dev.deviceKind === 'vacuum') {
       if (entity_id === dev.entityId) {
+        stateUpdated = true;
         dev.vacuumState = change.raw_state;
         if (change.attributes?.status !== undefined) {
           dev.vacuumStatus = change.attributes.status;
@@ -4813,6 +4852,7 @@ export class MatterManager {
       } else if (entity_id === dev.batteryEntity) {
         const numVal = parseFloat(change.raw_state);
         if (!isNaN(numVal)) {
+          stateUpdated = true;
           dev.battery = numVal;
           dev.vacuumMapped = mapHaVacuumStateToMatter(
             dev.vacuumState,
@@ -4822,11 +4862,12 @@ export class MatterManager {
         }
       } else if (entity_id === dev.cleaningModeEntity) {
         if (isStateAvailable(change.raw_state) && change.raw_state !== dev.haCleanMode) {
+          stateUpdated = true;
           dev.haCleanMode = change.raw_state;
           dev._syncCleanModeFromSelect = true;
         }
       }
-      if (activeEntry?.info) {
+      if (stateUpdated && activeEntry?.info) {
         activeEntry.info.vacuumState = dev.vacuumState;
         activeEntry.info.isOn = dev.isOn;
         activeEntry.info.battery = dev.battery;
@@ -4835,7 +4876,7 @@ export class MatterManager {
     }
 
     // Update live Matter node if active and online (serialized per node)
-    if (activeEntry && isAvailable) {
+    if (stateUpdated && activeEntry && isAvailable) {
       await this.enqueueNodeSync(activeEntry, dev);
     }
   }
