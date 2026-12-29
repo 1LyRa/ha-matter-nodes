@@ -61,6 +61,10 @@ function isStateAvailable(state) {
   return state !== 'unavailable' && state !== 'unknown' && state !== undefined && state !== null;
 }
 
+function isLocalMatterContext(context) {
+  return Boolean(context && context.offline === true);
+}
+
 function calculateDeviceAvailability(dev) {
   if (!dev) return false;
   if (!dev.entityStates || dev.entityStates.size === 0) {
@@ -1646,9 +1650,8 @@ export class MatterManager {
         const targetTempStep = stateObj.attributes?.target_temp_step ?? null;
         const hvacMode = stateObj.state;
         const hvacAction = stateObj.attributes?.hvac_action || null;
-        const isOn = hvacMode !== 'off';
-
-        const isAvailable = stateObj.state !== 'unavailable' && stateObj.state !== 'unknown';
+        const isAvailable = isStateAvailable(stateObj.state);
+        const isOn = isAvailable ? hvacMode !== 'off' : false;
 
         const entityStates = new Map();
         entityStates.set(entityId, stateObj.state);
@@ -2285,13 +2288,13 @@ export class MatterManager {
         entry.info.rawState = dev.rawState || (dev.isOn ? 'on' : 'off');
         await this.setNodeOnlineState(deviceId, entry, dev, dev.isAvailable !== false);
         if (dev.isAvailable !== false) {
-          await entry.updateFromHA(dev);
+          await this.enqueueNodeSync(entry, dev);
         }
         try {
           await entry.node.set({
             basicInformation: {
               hardwareVersionString: haVerString,
-              softwareVersionString: '1.9.0',
+              softwareVersionString: '1.9.1',
             },
           });
         } catch (_) {}
@@ -2396,7 +2399,7 @@ export class MatterManager {
           hardwareVersion: 1,
           hardwareVersionString: haVerString,
           softwareVersion: 1,
-          softwareVersionString: '1.9.0',
+          softwareVersionString: '1.9.1',
         },
       });
 
@@ -2408,7 +2411,7 @@ export class MatterManager {
             productName: dev.friendlyName.slice(0, 32),
             productLabel: dev.friendlyName.slice(0, 64),
             hardwareVersionString: haVerString,
-            softwareVersionString: '1.9.0',
+            softwareVersionString: '1.9.1',
           },
         });
       } catch (err) {
@@ -2449,11 +2452,11 @@ export class MatterManager {
           }
         }
 
-        let updatingFromHA = false;
+        let haUpdateDepth = 0;
         const onOffEvent = endpoint.events.onOff.onOff$Changed || endpoint.events.onOff.events?.onOff$Changed;
         if (onOffEvent) {
-          onOffEvent.on(async (newValue) => {
-            if (updatingFromHA) return;
+          onOffEvent.on(async (newValue, _oldValue, context) => {
+            if (haUpdateDepth > 0 || isLocalMatterContext(context)) return;
             console.log(`[Matter Node: ${dev.friendlyName}] Received command: ${newValue ? 'ON' : 'OFF'}`);
             dev.isOn = newValue;
             if (typeof info !== 'undefined' && info) info.isOn = newValue;
@@ -2463,12 +2466,12 @@ export class MatterManager {
 
         updateFromHA = async (newDev) => {
           if (endpoint.state.onOff.onOff !== newDev.isOn) {
-            updatingFromHA = true;
+            haUpdateDepth++;
             try {
               await endpoint.set({ onOff: { onOff: newDev.isOn } });
               info.isOn = newDev.isOn;
             } finally {
-              updatingFromHA = false;
+              haUpdateDepth = Math.max(0, haUpdateDepth - 1);
             }
           }
         };
@@ -2546,7 +2549,7 @@ export class MatterManager {
           }
         };
       } else if (dev.deviceKind === 'light') {
-        let updatingFromHA = false;
+        let haUpdateDepth = 0;
 
         if (dev.isMultiLight && Array.isArray(dev.channels) && dev.channels.length > 1) {
           // Multi-channel light node: Add an endpoint for each physical channel
@@ -2588,16 +2591,16 @@ export class MatterManager {
 
             const chOnOffEvent = ep.events.onOff.onOff$Changed || ep.events.onOff.events?.onOff$Changed;
             if (chOnOffEvent) {
-              chOnOffEvent.on(async (newValue) => {
-                if (updatingFromHA) return;
+              chOnOffEvent.on(async (newValue, _oldValue, context) => {
+                if (haUpdateDepth > 0 || isLocalMatterContext(context)) return;
                 console.log(`[Matter Node: ${dev.friendlyName} / ${ch.friendlyName}] onOff command: ${newValue ? 'ON' : 'OFF'}`);
                 sendChannelUpdateToHA(newValue);
               });
             }
 
             if (ep.events.levelControl?.events?.currentLevel$Changed) {
-              ep.events.levelControl.events.currentLevel$Changed.on(async (newLevel) => {
-                if (updatingFromHA || newLevel === null || newLevel === undefined) return;
+              ep.events.levelControl.events.currentLevel$Changed.on(async (newLevel, _oldLevel, context) => {
+                if (haUpdateDepth > 0 || isLocalMatterContext(context) || newLevel === null || newLevel === undefined) return;
                 const haBrightness = Math.max(1, Math.min(255, Math.round((newLevel / 254) * 255)));
                 ch.brightness = haBrightness;
                 sendChannelUpdateToHA(true, { brightness: haBrightness });
@@ -2605,8 +2608,8 @@ export class MatterManager {
             }
 
             if (ep.events.colorControl?.events?.colorTemperatureMireds$Changed) {
-              ep.events.colorControl.events.colorTemperatureMireds$Changed.on(async (mireds) => {
-                if (updatingFromHA || !mireds) return;
+              ep.events.colorControl.events.colorTemperatureMireds$Changed.on(async (mireds, _oldMireds, context) => {
+                if (haUpdateDepth > 0 || isLocalMatterContext(context) || !mireds) return;
                 const kelvin = Math.round(1000000 / mireds);
                 ch.colorTemp = mireds;
                 sendChannelUpdateToHA(true, { color_temp_kelvin: kelvin });
@@ -2615,7 +2618,7 @@ export class MatterManager {
           }
 
           updateFromHA = async (newDev) => {
-            updatingFromHA = true;
+            haUpdateDepth++;
             try {
               if (Array.isArray(newDev.channels)) {
                 for (const ch of newDev.channels) {
@@ -2644,7 +2647,7 @@ export class MatterManager {
                 }
               }
             } finally {
-              updatingFromHA = false;
+              haUpdateDepth = Math.max(0, haUpdateDepth - 1);
             }
           };
         } else {
@@ -2709,16 +2712,16 @@ export class MatterManager {
 
           const lightOnOffEvent = endpoint.events.onOff.onOff$Changed || endpoint.events.onOff.events?.onOff$Changed;
           if (lightOnOffEvent) {
-            lightOnOffEvent.on(async (newValue) => {
-              if (updatingFromHA) return;
+            lightOnOffEvent.on(async (newValue, _oldValue, context) => {
+              if (haUpdateDepth > 0 || isLocalMatterContext(context)) return;
               console.log(`[Matter Node: ${dev.friendlyName}] Light onOff command: ${newValue ? 'ON' : 'OFF'}`);
               sendLightUpdateToHA(newValue);
             });
           }
 
           if (endpoint.events.levelControl?.events?.currentLevel$Changed) {
-            endpoint.events.levelControl.events.currentLevel$Changed.on(async (newLevel) => {
-              if (updatingFromHA || newLevel === null || newLevel === undefined) return;
+            endpoint.events.levelControl.events.currentLevel$Changed.on(async (newLevel, _oldLevel, context) => {
+              if (haUpdateDepth > 0 || isLocalMatterContext(context) || newLevel === null || newLevel === undefined) return;
               const haBrightness = Math.max(1, Math.min(255, Math.round((newLevel / 254) * 255)));
               console.log(`[Matter Node: ${dev.friendlyName}] Light brightness command: ${haBrightness}/255 (Matter: ${newLevel})`);
               dev.brightness = haBrightness;
@@ -2728,8 +2731,8 @@ export class MatterManager {
           }
 
           if (endpoint.events.colorControl?.events?.colorTemperatureMireds$Changed) {
-            endpoint.events.colorControl.events.colorTemperatureMireds$Changed.on(async (mireds) => {
-              if (updatingFromHA || !mireds) return;
+            endpoint.events.colorControl.events.colorTemperatureMireds$Changed.on(async (mireds, _oldMireds, context) => {
+              if (haUpdateDepth > 0 || isLocalMatterContext(context) || !mireds) return;
               const kelvin = Math.round(1000000 / mireds);
               console.log(`[Matter Node: ${dev.friendlyName}] Light colorTemp command: ${mireds} mireds (${kelvin}K)`);
               dev.colorTemp = mireds;
@@ -2739,8 +2742,8 @@ export class MatterManager {
           }
 
           if (endpoint.events.colorControl?.events?.currentX$Changed && endpoint.events.colorControl?.events?.currentY$Changed) {
-            const handleXyChange = () => {
-              if (updatingFromHA) return;
+            const handleXyChange = (_newVal, _oldVal, context) => {
+              if (haUpdateDepth > 0 || isLocalMatterContext(context)) return;
               const x = endpoint.state.colorControl.currentX / 65536;
               const y = endpoint.state.colorControl.currentY / 65536;
               console.log(`[Matter Node: ${dev.friendlyName}] Light xy color command: [${x.toFixed(4)}, ${y.toFixed(4)}]`);
@@ -2753,7 +2756,7 @@ export class MatterManager {
           }
 
           updateFromHA = async (newDev) => {
-            updatingFromHA = true;
+            haUpdateDepth++;
             try {
               if (endpoint.state.onOff.onOff !== newDev.isOn) {
                 await endpoint.set({ onOff: { onOff: newDev.isOn } });
@@ -2799,7 +2802,7 @@ export class MatterManager {
                 }
               }
             } finally {
-              updatingFromHA = false;
+              haUpdateDepth = Math.max(0, haUpdateDepth - 1);
             }
           };
         }
@@ -2919,7 +2922,7 @@ export class MatterManager {
         const endpoint = await node.add(ThermostatClass, endpointConfig);
         endpoints.thermostat = endpoint;
 
-        let updatingFromHA = false;
+        let haUpdateDepth = 0;
         let tempDebounceTimer = null;
         let fanDebounceTimer = null;
         const pendingSetpoints = {};
@@ -2973,8 +2976,8 @@ export class MatterManager {
         // Thermostat HVAC Mode changes
         const systemModeEvent = tEvents?.systemMode$Changed || tEvents?.events?.systemMode$Changed;
         if (systemModeEvent) {
-          systemModeEvent.on(async (newMode) => {
-            if (updatingFromHA) return;
+          systemModeEvent.on(async (newMode, _oldMode, context) => {
+            if (haUpdateDepth > 0 || isLocalMatterContext(context)) return;
             const targetHaMode = matterSystemModeToHa(newMode, dev.supportedModes);
             console.log(`[Matter Node: ${dev.friendlyName}] Thermostat systemMode changed: ${newMode} -> HA mode: ${targetHaMode}`);
             dev.hvacMode = targetHaMode;
@@ -2991,8 +2994,8 @@ export class MatterManager {
         if (includeOnOff) {
           const onOffEvent = endpoint.events.onOff?.onOff$Changed || endpoint.events.onOff?.events?.onOff$Changed || endpoint.events.onOff?.events?.onOff$Changing;
           if (onOffEvent) {
-            onOffEvent.on(async (newValue) => {
-              if (updatingFromHA) return;
+            onOffEvent.on(async (newValue, _oldValue, context) => {
+              if (haUpdateDepth > 0 || isLocalMatterContext(context)) return;
               console.log(`[Matter Node: ${dev.friendlyName}] Climate power toggle command: ${newValue ? 'ON' : 'OFF'}`);
               dev.isOn = newValue;
               if (info) info.isOn = newValue;
@@ -3020,7 +3023,7 @@ export class MatterManager {
         // Fan Speed & Fan Mode for Climate Units with Fan Support
         if (includeFanControl && endpoint.events?.fanControl) {
           const applyFanCommand = async (targetHaMode, pct, spd) => {
-            if (updatingFromHA) return;
+            if (haUpdateDepth > 0) return;
             console.log(`[Matter Node: ${dev.friendlyName}] Fan command -> mode="${targetHaMode}", pct=${pct}%, spd=${spd}`);
             dev.fanMode = targetHaMode;
             if (info) info.fanMode = targetHaMode;
@@ -3084,16 +3087,16 @@ export class MatterManager {
 
           const fanModeEvent = endpoint.events.fanControl.fanMode$Changed || endpoint.events.fanControl.events?.fanMode$Changed || endpoint.events.fanControl.events?.fanMode$Changing;
           if (fanModeEvent) {
-            fanModeEvent.on(async (newMode) => {
-              if (updatingFromHA) return;
+            fanModeEvent.on(async (newMode, _oldMode, context) => {
+              if (haUpdateDepth > 0 || isLocalMatterContext(context)) return;
               const targetHaMode = matterFanModeToHa(newMode, dev.fanModes);
               if (!targetHaMode) return;
               await applyFanCommand(targetHaMode, null, null);
             });
           }
 
-          const handleSpeedPercentChange = (pct) => {
-            if (updatingFromHA || pct === null || pct === undefined) return;
+          const handleSpeedPercentChange = (pct, _oldPct, context) => {
+            if (haUpdateDepth > 0 || isLocalMatterContext(context) || pct === null || pct === undefined) return;
             if (fanDebounceTimer) clearTimeout(fanDebounceTimer);
             fanDebounceTimer = setTimeout(async () => {
               fanDebounceTimer = null;
@@ -3110,8 +3113,8 @@ export class MatterManager {
 
           const spdEvent = endpoint.events.fanControl.speedSetting$Changed || endpoint.events.fanControl.events?.speedSetting$Changing || endpoint.events.fanControl.events?.speedSetting$Changed;
           if (spdEvent) {
-            spdEvent.on((spd) => {
-              if (updatingFromHA || spd === null || spd === undefined) return;
+            spdEvent.on((spd, _oldSpd, context) => {
+              if (haUpdateDepth > 0 || isLocalMatterContext(context) || spd === null || spd === undefined) return;
               if (fanDebounceTimer) clearTimeout(fanDebounceTimer);
               fanDebounceTimer = setTimeout(async () => {
                 fanDebounceTimer = null;
@@ -3126,8 +3129,8 @@ export class MatterManager {
         // Cooling & Heating Setpoint changes (post-commit; triggered by both attribute writes and SetpointRaiseLower)
         const coolSetpointEvent = tEvents?.occupiedCoolingSetpoint$Changed || tEvents?.events?.occupiedCoolingSetpoint$Changed;
         if (coolSetpointEvent) {
-          coolSetpointEvent.on((newCool) => {
-            if (updatingFromHA || newCool === null || newCool === undefined) return;
+          coolSetpointEvent.on((newCool, _oldCool, context) => {
+            if (haUpdateDepth > 0 || isLocalMatterContext(context) || newCool === null || newCool === undefined) return;
             const haTemp = snapTemperatureToStep(convertMatterToTemperature(newCool, dev.tempUnit), dev.targetTempStep);
             console.log(`[Matter Node: ${dev.friendlyName}] Cooling setpoint command: ${newCool} (HA: ${haTemp}${dev.tempUnit})`);
             pendingSetpoints.cooling = haTemp;
@@ -3139,8 +3142,8 @@ export class MatterManager {
 
         const heatSetpointEvent = tEvents?.occupiedHeatingSetpoint$Changed || tEvents?.events?.occupiedHeatingSetpoint$Changed;
         if (heatSetpointEvent) {
-          heatSetpointEvent.on((newHeat) => {
-            if (updatingFromHA || newHeat === null || newHeat === undefined) return;
+          heatSetpointEvent.on((newHeat, _oldHeat, context) => {
+            if (haUpdateDepth > 0 || isLocalMatterContext(context) || newHeat === null || newHeat === undefined) return;
             const haTemp = snapTemperatureToStep(convertMatterToTemperature(newHeat, dev.tempUnit), dev.targetTempStep);
             console.log(`[Matter Node: ${dev.friendlyName}] Heating setpoint command: ${newHeat} (HA: ${haTemp}${dev.tempUnit})`);
             pendingSetpoints.heating = haTemp;
@@ -3151,7 +3154,7 @@ export class MatterManager {
         }
 
         updateFromHA = async (newDev) => {
-          updatingFromHA = true;
+          haUpdateDepth++;
           try {
             const liveBounds = computeThermostatSetpointBounds(newDev);
             const tUpdates = {};
@@ -3164,15 +3167,17 @@ export class MatterManager {
               if (info) info.currentTemp = newDev.currentTemp;
             }
 
-            const targetMMode = haModeToMatterSystemMode(newDev.hvacMode);
-            if (endpoint.state.thermostat.systemMode !== targetMMode) {
-              tUpdates.systemMode = targetMMode;
-            }
-            if (info) {
-              info.hvacMode = newDev.hvacMode;
-              info.isOn = newDev.hvacMode !== 'off';
-              info.hvacAction = newDev.hvacAction;
-              info.presetMode = newDev.presetMode ?? null;
+            if (isStateAvailable(newDev.hvacMode)) {
+              const targetMMode = haModeToMatterSystemMode(newDev.hvacMode);
+              if (endpoint.state.thermostat.systemMode !== targetMMode) {
+                tUpdates.systemMode = targetMMode;
+              }
+              if (info) {
+                info.hvacMode = newDev.hvacMode;
+                info.isOn = newDev.hvacMode !== 'off';
+                info.hvacAction = newDev.hvacAction;
+                info.presetMode = newDev.presetMode ?? null;
+              }
             }
 
             const nextRunningState = haHvacActionToRunningState(newDev.hvacAction);
@@ -3244,7 +3249,7 @@ export class MatterManager {
               if (info) info.isOn = newDev.isOn;
             }
 
-            if (includeFanControl && newDev.fanMode && endpoint.state?.fanControl) {
+            if (includeFanControl && isStateAvailable(newDev.fanMode) && endpoint.state?.fanControl) {
               const targetFM = haFanModeToMatter(newDev.fanMode);
               const targetPct = haFanModeToPercent(newDev.fanMode, dev.fanModes);
               const targetSpd = haFanModeToSpeed(newDev.fanMode, dev.fanModes);
@@ -3267,7 +3272,7 @@ export class MatterManager {
               }
             }
           } finally {
-            updatingFromHA = false;
+            haUpdateDepth = Math.max(0, haUpdateDepth - 1);
           }
         };
       } else if (dev.deviceKind === 'purifier') {
@@ -3382,11 +3387,11 @@ export class MatterManager {
         const endpoint = await node.add(PurifierClass, epConfig);
         endpoints.purifier = endpoint;
 
-        let updatingFromHA = false;
+        let haUpdateDepth = 0;
         let fanDebounceTimer = null;
 
-        const sendPurifierPower = async (turnOn) => {
-          if (updatingFromHA) return;
+        const sendPurifierPower = async (turnOn, _oldVal, context) => {
+          if (haUpdateDepth > 0 || isLocalMatterContext(context)) return;
           console.log(`[Matter Node: ${dev.friendlyName}] Purifier power command: ${turnOn ? 'ON' : 'OFF'}`);
           dev.isOn = turnOn;
           if (info) info.isOn = turnOn;
@@ -3403,7 +3408,7 @@ export class MatterManager {
         }
 
         const applyFanSpeed = async (pct) => {
-          if (updatingFromHA || pct === null || pct === undefined) return;
+          if (haUpdateDepth > 0 || pct === null || pct === undefined) return;
           console.log(`[Matter Node: ${dev.friendlyName}] Purifier set speed: ${pct}%`);
           dev.percentage = pct;
           if (info) info.percentage = pct;
@@ -3423,8 +3428,8 @@ export class MatterManager {
         if (endpoint.events?.fanControl) {
           const pctEvent = endpoint.events.fanControl.events?.percentSetting$Changing || endpoint.events.fanControl.events?.percentSetting$Changed;
           if (pctEvent) {
-            pctEvent.on((pct) => {
-              if (updatingFromHA) return;
+            pctEvent.on((pct, _oldPct, context) => {
+              if (haUpdateDepth > 0 || isLocalMatterContext(context)) return;
               if (fanDebounceTimer) clearTimeout(fanDebounceTimer);
               fanDebounceTimer = setTimeout(() => {
                 fanDebounceTimer = null;
@@ -3435,8 +3440,8 @@ export class MatterManager {
 
           const spdEvent = endpoint.events.fanControl.events?.speedSetting$Changing || endpoint.events.fanControl.events?.speedSetting$Changed;
           if (spdEvent) {
-            spdEvent.on((spd) => {
-              if (updatingFromHA || spd === null || spd === undefined) return;
+            spdEvent.on((spd, _oldSpd, context) => {
+              if (haUpdateDepth > 0 || isLocalMatterContext(context) || spd === null || spd === undefined) return;
               const pct = Math.max(0, Math.min(100, Math.round((spd / 10) * 100)));
               if (fanDebounceTimer) clearTimeout(fanDebounceTimer);
               fanDebounceTimer = setTimeout(() => {
@@ -3448,8 +3453,8 @@ export class MatterManager {
 
           const modeEvent = endpoint.events.fanControl.events?.fanMode$Changed || endpoint.events.fanControl.events?.fanMode$Changing;
           if (modeEvent) {
-            modeEvent.on(async (mode) => {
-              if (updatingFromHA) return;
+            modeEvent.on(async (mode, _oldMode, context) => {
+              if (haUpdateDepth > 0 || isLocalMatterContext(context)) return;
               if (mode === FanControl.FanMode.Auto) {
                 console.log(`[Matter Node: ${dev.friendlyName}] Purifier fanMode: AUTO`);
                 if (dev.autoEntity) {
@@ -3469,7 +3474,7 @@ export class MatterManager {
         }
 
         updateFromHA = async (newDev) => {
-          updatingFromHA = true;
+          haUpdateDepth++;
           try {
             if (endpoint.state.onOff.onOff !== newDev.isOn) {
               await endpoint.set({ onOff: { onOff: newDev.isOn } });
@@ -3565,7 +3570,7 @@ export class MatterManager {
               }
             }
           } finally {
-            updatingFromHA = false;
+            haUpdateDepth = Math.max(0, haUpdateDepth - 1);
           }
         };
       } else if (dev.deviceKind === 'fan') {
@@ -3594,13 +3599,13 @@ export class MatterManager {
         });
         endpoints.fan = endpoint;
 
-        let updatingFromHA = false;
+        let haUpdateDepth = 0;
         let fanDebounceTimer = null;
 
         const onOffEvent = endpoint.events.onOff?.events?.onOff$Changed || endpoint.events.onOff?.events?.onOff$Changing;
         if (onOffEvent) {
-          onOffEvent.on(async (newValue) => {
-            if (updatingFromHA) return;
+          onOffEvent.on(async (newValue, _oldValue, context) => {
+            if (haUpdateDepth > 0 || isLocalMatterContext(context)) return;
             console.log(`[Matter Node: ${dev.friendlyName}] Fan onOff command: ${newValue ? 'ON' : 'OFF'}`);
             dev.isOn = newValue;
             if (info) info.isOn = newValue;
@@ -3608,8 +3613,8 @@ export class MatterManager {
           });
         }
 
-        const handleFanSpeedChange = (pct) => {
-          if (updatingFromHA || pct === null || pct === undefined) return;
+        const handleFanSpeedChange = (pct, _oldPct, context) => {
+          if (haUpdateDepth > 0 || isLocalMatterContext(context) || pct === null || pct === undefined) return;
           if (fanDebounceTimer) clearTimeout(fanDebounceTimer);
           fanDebounceTimer = setTimeout(async () => {
             fanDebounceTimer = null;
@@ -3627,16 +3632,16 @@ export class MatterManager {
           }
           const spdEvent = endpoint.events.fanControl.events?.speedSetting$Changing || endpoint.events.fanControl.events?.speedSetting$Changed;
           if (spdEvent) {
-            spdEvent.on((spd) => {
-              if (updatingFromHA || spd === null || spd === undefined) return;
+            spdEvent.on((spd, _oldSpd, context) => {
+              if (haUpdateDepth > 0 || isLocalMatterContext(context) || spd === null || spd === undefined) return;
               const pct = Math.max(0, Math.min(100, Math.round((spd / 10) * 100)));
-              handleFanSpeedChange(pct);
+              handleFanSpeedChange(pct, null, context);
             });
           }
         }
 
         updateFromHA = async (newDev) => {
-          updatingFromHA = true;
+          haUpdateDepth++;
           try {
             if (endpoint.state.onOff.onOff !== newDev.isOn) {
               await endpoint.set({ onOff: { onOff: newDev.isOn } });
@@ -3659,7 +3664,7 @@ export class MatterManager {
               }
             }
           } finally {
-            updatingFromHA = false;
+            haUpdateDepth = Math.max(0, haUpdateDepth - 1);
           }
         };
       } else if (dev.deviceKind === 'closure') {
@@ -4366,6 +4371,7 @@ export class MatterManager {
         offlineTimer: null,
         isTransitioning: false,
         desiredOnline: dev.isAvailable !== false,
+        syncChain: Promise.resolve(),
       };
 
       this.nodes.set(deviceId, activeEntry);
@@ -4559,6 +4565,21 @@ export class MatterManager {
     }
   }
 
+  enqueueNodeSync(activeEntry, dev) {
+    if (!activeEntry || typeof activeEntry.updateFromHA !== 'function') {
+      return Promise.resolve();
+    }
+    const prev = activeEntry.syncChain || Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(async () => {
+        if (!activeEntry.node || activeEntry.node.lifecycle?.isClosed) return;
+        await activeEntry.updateFromHA(dev);
+      });
+    activeEntry.syncChain = next;
+    return next;
+  }
+
   async handleHAStateChange(change) {
     const { entity_id, new_state } = change;
     const deviceId = this.entityToDeviceId.get(entity_id);
@@ -4607,6 +4628,11 @@ export class MatterManager {
       activeEntry.info.isAvailable = isAvailable;
       activeEntry.info.rawState = dev.rawState;
       await this.setNodeOnlineState(deviceId, activeEntry, dev, isAvailable);
+    }
+
+    // Never overwrite last-known device state or push unavailable/unknown states into Matter
+    if (!isStateAvailable(change.raw_state)) {
+      return;
     }
 
     // Update discovered state
@@ -4808,9 +4834,9 @@ export class MatterManager {
       }
     }
 
-    // Update live Matter node if active and online
+    // Update live Matter node if active and online (serialized per node)
     if (activeEntry && isAvailable) {
-      await activeEntry.updateFromHA(dev);
+      await this.enqueueNodeSync(activeEntry, dev);
     }
   }
 

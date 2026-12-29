@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.9.1] - 2026-12-29
+
+- **Prevent Reload State-Sync Echoes & Spurious `unavailable` Writes to Home Assistant**:
+  - Added `isLocalMatterContext(context)` (`context?.offline === true`) checks to all Matter attribute `$Changed`/`$Changing` listeners across switches, pumps, lights, thermostats/ACs, purifiers, and fans so internal HA→Matter `endpoint.set()` updates can never echo commands back to Home Assistant (fixing spurious `climate.set_hvac_mode("off")` calls on thermostats and duplicate `select.select_option` AC fan beeps during integration reloads).
+  - Replaced single-boolean `updatingFromHA` flags with per-node serialized sync queues (`enqueueNodeSync`) and re-entrant `haUpdateDepth` counters, eliminating overlapping Matter transaction races (`Transaction Tx waiting on ...`) when multiple entities on the same device update simultaneously.
+  - Guarded `handleHAStateChange()` and climate `updateFromHA()` against `unavailable` and `unknown` states so transient Home Assistant integration reloads preserve last-known state instead of overwriting modes/fan speeds with `unavailable` or mapping them to Matter `Off`.
+
 ## [1.9.0] - 2026-12-29
 
 - **Matter Robotic Vacuum Cleaner (`0x0074`) & Routine Support in `RvcCleanMode`**:
